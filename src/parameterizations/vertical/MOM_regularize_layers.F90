@@ -57,9 +57,9 @@ type, public :: regularize_layers_CS ; private
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to
                              !! regulate the timing of diagnostic output.
   integer :: answer_date     !< The vintage of the order of arithmetic and expressions in this module's
-                             !! calculations.  Values below 20190101 recover the answers from the
-                             !! end of 2018, while higher values use updated and more robust forms
-                             !! of the same expressions.
+                             !! calculations.  Values below 20190101 recover the answers from the end
+                             !! of 2018, while higher values use updated and more robust forms of the
+                             !! same expressions.  Values above 20261231 avoid some extra divisions.
   logical :: debug           !< If true, do more thorough checks for debugging purposes.
 
   integer :: id_def_rat = -1 !< A diagnostic ID
@@ -180,6 +180,7 @@ subroutine regularize_surface(h, tv, dt, ea, eb, G, GV, US, CS)
   real :: max_def_rat  ! The maximum value of the ratio of the thickness deficit to the minimum depth [nondim]
   real :: Rcv_min_det  ! The lightest coordinate density that can detrain into a layer [R ~> kg m-3]
   real :: Rcv_max_det  ! The densest coordinate density that can detrain into a layer [R ~> kg m-3]
+  real :: I_h       ! The inverse of a thickness [H-1 ~> m-1 or m2 kg-1]
 
   real :: int_top, int_bot ! The interface depths above and below a layer [H ~> m or kg m-2], positive upward.
   real :: h_predicted  ! An updated thickness [H ~> m or kg m-2]
@@ -323,8 +324,14 @@ subroutine regularize_surface(h, tv, dt, ea, eb, G, GV, US, CS)
             h_prev = h_2d(i,nkmb)
             h_2d(i,nkmb) = h_2d(i,nkmb) + h_add
 
-            T_2d(i,nkmb) = (h_prev*T_2d(i,nkmb) + h_add*T_2d(i,k)) / h_2d(i,nkmb)
-            S_2d(i,nkmb) = (h_prev*S_2d(i,nkmb) + h_add*S_2d(i,k)) / h_2d(i,nkmb)
+            if (CS%answer_date <= 20261231) then
+              T_2d(i,nkmb) = (h_prev*T_2d(i,nkmb) + h_add*T_2d(i,k)) / h_2d(i,nkmb)
+              S_2d(i,nkmb) = (h_prev*S_2d(i,nkmb) + h_add*S_2d(i,k)) / h_2d(i,nkmb)
+            else
+              I_h = 1.0 / h_2d(i,nkmb)
+              T_2d(i,nkmb) = (h_prev*T_2d(i,nkmb) + h_add*T_2d(i,k)) * I_h
+              S_2d(i,nkmb) = (h_prev*S_2d(i,nkmb) + h_add*S_2d(i,k)) * I_h
+            endif
 
             if ((e_2d(i,nkmb+1) <= e_filt(i,nkmb+1)) .or. &
                 (h_add_tot(i) > CS%sufficient_adjustment*h_add_tgt(i))) then
@@ -399,8 +406,14 @@ subroutine regularize_surface(h, tv, dt, ea, eb, G, GV, US, CS)
                 d_ea(i,k2) = d_ea(i,k2) + h_add
                 kmax_d_ea = max(kmax_d_ea, k2)
                 ! This is upwind.  It should perhaps be higher order...
-                T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) / h_2d(i,k2)
-                S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) / h_2d(i,k2)
+                if (CS%answer_date <= 20261231) then
+                  T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) / h_2d(i,k2)
+                  S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) / h_2d(i,k2)
+                else
+                  I_h = 1.0 / h_2d(i,k2)
+                  T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) * I_h
+                  S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) * I_h
+                endif
                 h_det_tot = h_det_tot + h_add
 
                 h_2d(i,k1) = h_2d(i,k1) - h_add
@@ -422,8 +435,14 @@ subroutine regularize_surface(h, tv, dt, ea, eb, G, GV, US, CS)
               e_2d(i,k2) = e_2d(i,k2+1) + h_2d(i,k2)
               d_ea(i,k2) = d_ea(i,k2) + h_add
               kmax_d_ea = max(kmax_d_ea, k2)
-              T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) / h_2d(i,k2)
-              S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) / h_2d(i,k2)
+              if (CS%answer_date <= 20261231) then
+                T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) / h_2d(i,k2)
+                S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) / h_2d(i,k2)
+              else
+                I_h = 1.0 / h_2d(i,k2)
+                T_2d(i,k2) = (h_prev*T_2d(i,k2) + h_add*T_2d(i,k1)) * I_h
+                S_2d(i,k2) = (h_prev*S_2d(i,k2) + h_add*S_2d(i,k1)) * I_h
+              endif
               h_det_tot = h_det_tot + h_add
 
               h_2d(i,k1) = 0.0
@@ -527,14 +546,28 @@ subroutine regularize_surface(h, tv, dt, ea, eb, G, GV, US, CS)
       ! layer has already been dealt with separately.
       h_2d(i,nkmb) = h_2d(i,nkmb) + int_flux(nkmb)
 
-      T_2d(i,1) = (T_2d(i,1)*h_prev_1d(1) - int_Tflux(2)) / h_2d(i,1)
-      S_2d(i,1) = (S_2d(i,1)*h_prev_1d(1) - int_Sflux(2)) / h_2d(i,1)
-      do k=2,nkmb-1
-        T_2d(i,k) = (T_2d(i,k)*h_prev_1d(k) + (int_Tflux(k) - int_Tflux(k+1))) / h_2d(i,k)
-        S_2d(i,k) = (S_2d(i,k)*h_prev_1d(k) + (int_Sflux(k) - int_Sflux(k+1))) / h_2d(i,k)
-      enddo
-      T_2d(i,nkmb) = (T_2d(i,nkmb)*h_prev_1d(nkmb) + int_Tflux(nkmb) ) / h_2d(i,nkmb)
-      S_2d(i,nkmb) = (S_2d(i,nkmb)*h_prev_1d(nkmb) + int_Sflux(nkmb) ) / h_2d(i,nkmb)
+      if (CS%answer_date <= 20261231) then
+        T_2d(i,1) = (T_2d(i,1)*h_prev_1d(1) - int_Tflux(2)) / h_2d(i,1)
+        S_2d(i,1) = (S_2d(i,1)*h_prev_1d(1) - int_Sflux(2)) / h_2d(i,1)
+        do k=2,nkmb-1
+          T_2d(i,k) = (T_2d(i,k)*h_prev_1d(k) + (int_Tflux(k) - int_Tflux(k+1))) / h_2d(i,k)
+          S_2d(i,k) = (S_2d(i,k)*h_prev_1d(k) + (int_Sflux(k) - int_Sflux(k+1))) / h_2d(i,k)
+        enddo
+        T_2d(i,nkmb) = (T_2d(i,nkmb)*h_prev_1d(nkmb) + int_Tflux(nkmb) ) / h_2d(i,nkmb)
+        S_2d(i,nkmb) = (S_2d(i,nkmb)*h_prev_1d(nkmb) + int_Sflux(nkmb) ) / h_2d(i,nkmb)
+      else
+        I_h = 1.0 / h_2d(i,1)
+        T_2d(i,1) = (T_2d(i,1)*h_prev_1d(1) - int_Tflux(2)) * I_h
+        S_2d(i,1) = (S_2d(i,1)*h_prev_1d(1) - int_Sflux(2)) * I_h
+        do k=2,nkmb-1
+          I_h = 1.0 / h_2d(i,k)
+          T_2d(i,k) = (T_2d(i,k)*h_prev_1d(k) + (int_Tflux(k) - int_Tflux(k+1))) * I_h
+          S_2d(i,k) = (S_2d(i,k)*h_prev_1d(k) + (int_Sflux(k) - int_Sflux(k+1))) * I_h
+        enddo
+        I_h = 1.0 / h_2d(i,nkmb)
+        T_2d(i,nkmb) = (T_2d(i,nkmb)*h_prev_1d(nkmb) + int_Tflux(nkmb) ) * I_h
+        S_2d(i,nkmb) = (S_2d(i,nkmb)*h_prev_1d(nkmb) + int_Sflux(nkmb) ) * I_h
+      endif
 
     endif ; enddo ! i-loop
 
@@ -762,8 +795,8 @@ subroutine regularize_layers_init(Time, G, GV, param_file, diag, CS)
                  "The vintage of the order of arithmetic and expressions in the regularize "//&
                  "layers calculations.  Values below 20190101 recover the answers from the "//&
                  "end of 2018, while higher values use updated and more robust forms of the "//&
-                 "same expressions.", &
-                 default=default_answer_date, do_not_log=.not.GV%Boussinesq)
+                 "same expressions.  Values above 20261231 avoid some extra divisions.", &
+                 default=min(default_answer_date,20261231), do_not_log=.not.GV%Boussinesq)
     if (.not.GV%Boussinesq) CS%answer_date = max(CS%answer_date, 20230701)
   endif
 
