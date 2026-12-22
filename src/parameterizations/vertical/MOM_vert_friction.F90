@@ -215,7 +215,7 @@ subroutine vertFPmix(ui, vi, uold, vold, hbl_h, h, forces, dt, lpost, Cemp_NL, G
   real,                    intent(in) :: Cemp_NL !< empirical coefficient of non-local momentum mixing [nondim]
   logical,                 intent(in) :: lpost   !< Compute and make available FPMix diagnostics
   type(unit_scale_type),   intent(in) :: US      !< A dimensional unit scaling type
-  type(vertvisc_CS),       pointer    :: CS      !< Vertical viscosity control structure
+  type(vertvisc_CS),       intent(inout) :: CS   !< Vertical viscosity control structure
   type(ocean_OBC_type),    pointer    :: OBC     !< Open boundary condition structure
   type(wave_parameters_CS), &
                    optional, pointer  :: Waves   !< Container for wave/Stokes information
@@ -441,6 +441,9 @@ end subroutine vertFPmix
 subroutine find_coupling_coef_gl90(a_cpl_gl90, hvel, i, j, z_i, G, GV, CS, VarMix, work_on_u)
   type(ocean_grid_type), intent(in) :: G        !< Grid structure.
   type(verticalGrid_type), intent(in) :: GV     !< Vertical grid structure.
+  real, dimension(SZK_(GV)+1),intent(out) :: a_cpl_gl90   !< Coupling coefficient associated
+                                                !! with GL90 across interfaces; is not
+                                                !! included in a_cpl [H T-1 ~> m s-1 or Pa s m-1].
   real, dimension(SZK_(GV)), intent(in) :: hvel !< Distance between interfaces
                                                 !! at velocity points [Z ~> m]
   integer, intent(in) :: i                      !< Column i-index
@@ -448,9 +451,6 @@ subroutine find_coupling_coef_gl90(a_cpl_gl90, hvel, i, j, z_i, G, GV, CS, VarMi
   real, dimension(SZK_(GV)+1), intent(in) :: z_i  !< Estimate of interface heights above the
                                                 !! bottom, normalized by the GL90 bottom
                                                 !! boundary layer thickness [nondim]
-  real, dimension(SZK_(GV)+1),intent(out) :: a_cpl_gl90   !< Coupling coefficient associated
-                                                !! with GL90 across interfaces; is not
-                                                !! included in a_cpl [H T-1 ~> m s-1 or Pa s m-1].
   type(vertvisc_cs), intent(in) :: CS           !< Vertical viscosity control structure
   type(VarMix_CS), intent(in) :: VarMix         !< Variable mixing coefficients
   logical, intent(in) :: work_on_u              !< If true, u-points are being calculated,
@@ -557,7 +557,7 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
   type(accel_diag_ptrs), intent(inout)   :: ADp    !< Accelerations in the momentum
                                                    !! equations for diagnostics
   type(cont_diag_ptrs),  intent(inout)   :: CDp    !< Continuity equation terms
-  type(vertvisc_CS),     pointer         :: CS     !< Vertical viscosity control structure
+  type(vertvisc_CS),     intent(inout)   :: CS     !< Vertical viscosity control structure
   real, dimension(SZIB_(G),SZJ_(G)), &
                    optional, intent(out) :: taux_bot !< Zonal bottom stress from ocean to
                                                      !! rock [R L Z T-2 ~> Pa]
@@ -574,17 +574,6 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
 
   ! Local variables
 
-  real :: b1
-    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
-  real :: c1(SZK_(GV))
-    ! A variable used by the tridiagonal solver [nondim].
-  real :: d1
-    ! d1=1-c1 is used by the tridiagonal solver [nondim].
-  real :: Ray
-    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
-  real :: b_denom_1
-    ! The first term in the denominator of b1 [H ~> m or kg m-2].
-
   real :: Hmix             ! The mixed layer thickness over which stress
                            ! is applied with direct_stress [H ~> m or kg m-2].
   real :: I_Hmix           ! The inverse of Hmix [H-1 ~> m-1 or m2 kg-1].
@@ -597,7 +586,8 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
                            ! by the density [H L T-1 ~> m2 s-1 or kg m-1 s-1].
   real :: accel_underflow  ! An acceleration magnitude that is so small that values that are less
                            ! than this are diagnosed as 0 [L T-2 ~> m s-2].
-  real :: zDS, h_a         ! Temporary thickness variables used with direct_stress [H ~> m or kg m-2]
+  real :: zDS              ! Accumulated thickness used with direct_stress [H ~> m or kg m-2]
+  real :: h_a              ! Layer thickness used with direct_stress [H ~> m or kg m-2]
   real :: hfr              ! Temporary ratio of thicknesses used with direct_stress [nondim]
   real :: surface_stress(SZIB_(G), SZJB_(G))
     ! The same as stress, unless the wind stress is applied as a body force
@@ -611,18 +601,17 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
 
   logical :: DoStokesMixing
   logical :: lfpmix
+  logical :: find_GL_KE
 
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz, n
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
   Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
 
-  if (.not.associated(CS)) call MOM_error(FATAL,"MOM_vert_friction(visc): "// &
-         "Module must be initialized before it is used.")
-
   if (.not.CS%initialized) call MOM_error(FATAL,"MOM_vert_friction(visc): "// &
          "Module must be initialized before it is used.")
 
-  if (CS%id_GLwork > 0) then
+  find_GL_KE = (CS%id_GLwork > 0)
+  if (find_GL_KE) then
     allocate(KE_u(G%IsdB:G%IedB,G%jsd:G%jed,GV%ke), source=0.0)
     allocate(KE_v(G%isd:G%ied,G%JsdB:G%JedB,GV%ke), source=0.0)
     allocate(KE_term(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=0.0)
@@ -698,7 +687,7 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
         h_a = 0.5 * (h(i,j,k) + h(i+1,j,k)) + h_neglect
         hfr = 1.0 ; if ((zDS+h_a) > Hmix) hfr = (Hmix - zDS) / h_a
         u(I,j,k) = u(I,j,k) + I_Hmix * hfr * stress
-        if (associated(ADp%du_dt_str)) ADp%du_dt_str(i,J,k) = (I_Hmix * hfr * stress) * Idt
+        if (associated(ADp%du_dt_str)) ADp%du_dt_str(I,j,k) = (I_Hmix * hfr * stress) * Idt
         zDS = zDS + h_a ; if (zDS >= Hmix) exit
       enddo
     endif ; enddo ; enddo
@@ -734,102 +723,14 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
   ! c1(k) is -c'_(k - 1)
   ! and the right-hand-side is destructively updated to be d'_k
 
-  do j=G%jsc,G%jec ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
-    Ray = 0.
-    if (allocated(visc%Ray_u)) Ray = visc%Ray_u(I,j,1)
-
-    b_denom_1 = CS%h_u(I,j,1) + dt * (Ray + CS%a_u(I,j,1))
-    b1 = 1. / (b_denom_1 + dt * CS%a_u(I,j,2))
-    d1 = b_denom_1 * b1
-    u(I,j,1) = b1 * (CS%h_u(I,j,1) * u(I,j,1) + surface_stress(I,j))
-
-    if (associated(ADp%du_dt_str)) then
-      ADp%du_dt_str(I,j,1) = b1 * (CS%h_u(I,j,1) * ADp%du_dt_str(I,j,1) + surface_stress(I,j) * Idt)
-    endif
-
-    do k=2,nz
-      if (allocated(visc%Ray_u)) Ray = visc%Ray_u(I,j,k)
-
-      c1(k) = dt * CS%a_u(I,j,K) * b1
-      b_denom_1 = CS%h_u(I,j,k) + dt * (Ray + CS%a_u(I,j,K) * d1)
-      b1 = 1. / (b_denom_1 + dt * CS%a_u(I,j,K+1))
-      d1 = b_denom_1 * b1
-      u(I,j,k) = (CS%h_u(I,j,k) * u(I,j,k) + dt * CS%a_u(I,j,K) * u(I,j,k-1)) * b1
-
-      if (associated(ADp%du_dt_str)) then
-        ADp%du_dt_str(I,j,k) = (CS%h_u(I,j,k) * ADp%du_dt_str(I,j,k) &
-            + dt * CS%a_u(I,j,K) * ADp%du_dt_str(I,j,k-1)) * b1
-      endif
-
-      !### Force FMA evaluation of b1 by blocking lookahead with an impossible branch.
-      if (dt < 0) exit
-    enddo
-
-    if (associated(ADp%du_dt_str)) then
-      if (abs(ADp%du_dt_str(I,j,nz)) < accel_underflow) &
-        ADp%du_dt_str(I,j,nz) = 0.
-    endif
-
-    do k=nz-1,1,-1
-      u(I,j,k) = u(I,j,k) + c1(k+1) * u(I,j,k+1)
-
-      if (associated(ADp%du_dt_str)) then
-        ADp%du_dt_str(I,j,k) = ADp%du_dt_str(I,j,k) + c1(k+1) * ADp%du_dt_str(I,j,k+1)
-
-        if (abs(ADp%du_dt_str(I,j,k)) < accel_underflow) &
-          ADp%du_dt_str(I,j,k) = 0.0
-      endif
-    enddo
-  endif ; enddo ; enddo
+  call vertvisc_solve_u(u, surface_stress, visc, ADp, dt, Idt, accel_underflow, G, GV, CS)
 
   ! compute vertical velocity tendency that arises from GL90 viscosity;
   ! follow tridiagonal solve method as above; to avoid corrupting u,
   ! use ADp%du_dt_visc_gl90 as a placeholder for updated u (due to GL90) until last do loop
-  if ((CS%id_du_dt_visc_gl90 > 0) .or. (CS%id_GLwork > 0)) then
+  if ((CS%id_du_dt_visc_gl90 > 0) .or. find_GL_KE) then
     if (associated(ADp%du_dt_visc_gl90)) then
-      do j=G%jsc,G%jec ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
-        b_denom_1 = CS%h_u(I,j,1)  ! CS%a_u_gl90(I,j,1) is zero
-        b1 = 1.0 / (b_denom_1 + dt * CS%a_u_gl90(I,j,2))
-        d1 = b_denom_1 * b1
-
-        ADp%du_dt_visc_gl90(I,j,1) = b1 * (CS%h_u(I,j,1) * ADp%du_dt_visc_gl90(I,j,1))
-
-        do k=2,nz
-          c1(k) = dt * CS%a_u_gl90(I,j,K) * b1
-          b_denom_1 = CS%h_u(I,j,k) + dt * (CS%a_u_gl90(I,j,K)*d1)
-          b1 = 1.0 / (b_denom_1 + dt * CS%a_u_gl90(I,j,K+1))
-          d1 = b_denom_1 * b1
-
-          ADp%du_dt_visc_gl90(I,j,k) = (CS%h_u(I,j,k) * ADp%du_dt_visc_gl90(I,j,k) &
-              + dt * CS%a_u_gl90(I,j,K) * ADp%du_dt_visc_gl90(I,j,k-1)) * b1
-        enddo
-
-        ! back substitute to solve for new velocities, held by ADp%du_dt_visc_gl90
-        do k=nz-1,1,-1
-          ADp%du_dt_visc_gl90(I,j,k) = &
-              ADp%du_dt_visc_gl90(I,j,k) + c1(k+1) * ADp%du_dt_visc_gl90(I,j,k+1)
-        enddo
-
-        do k=1,nz
-          ! now fill ADp%du_dt_visc_gl90(I,j,k) with actual velocity tendency due to GL90;
-          ! note that on RHS: ADp%du_dt_visc(I,j,k) holds the original velocity value u(I,j,k)
-          ! and ADp%du_dt_visc_gl90(I,j,k) the updated velocity due to GL90
-          ADp%du_dt_visc_gl90(I,j,k) = &
-              (ADp%du_dt_visc_gl90(I,j,k) - ADp%du_dt_visc(I,j,k)) * Idt
-
-          if (abs(ADp%du_dt_visc_gl90(I,j,k)) < accel_underflow) then
-            ADp%du_dt_visc_gl90(I,j,k) = 0.0
-          endif
-        enddo
-
-        ! to compute energetics, we need to multiply by u*h, where u is original velocity before
-        ! velocity update; note that ADp%du_dt_visc(I,j,k) holds the original velocity value u(I,j,k)
-        if (CS%id_GLwork > 0) then
-          do k=1,nz
-            KE_u(I,j,k) = ADp%du_dt_visc(I,j,k) * CS%h_u(I,j,k) * G%areaCu(I,j) * ADp%du_dt_visc_gl90(I,j,k)
-          enddo
-        endif
-      endif ; enddo ; enddo
+      call vertvisc_gl90_u(ADp, KE_u, dt, Idt, accel_underflow, find_GL_KE, G, GV, CS)
     endif
   endif
 
@@ -928,102 +829,14 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
     enddo ; enddo
   endif
 
-  do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
-    Ray = 0.
-    if (allocated(visc%Ray_v)) Ray = visc%Ray_v(i,J,1)
-
-    b_denom_1 = CS%h_v(i,J,1) + dt * (Ray + CS%a_v(i,J,1))
-    b1 = 1.0 / (b_denom_1 + dt*CS%a_v(i,J,2))
-    d1 = b_denom_1 * b1
-    v(i,J,1) = b1 * (CS%h_v(i,J,1) * v(i,J,1) + surface_stress(i,J))
-
-    if (associated(ADp%dv_dt_str)) then
-      ADp%dv_dt_str(i,J,1) = b1 * (CS%h_v(i,J,1) * ADp%dv_dt_str(i,J,1) + surface_stress(i,J) * Idt)
-    endif
-
-    do k=2,nz
-      if (allocated(visc%Ray_v)) Ray = visc%Ray_v(i,J,k)
-
-      c1(k) = dt * CS%a_v(i,J,K) * b1
-      b_denom_1 = CS%h_v(i,J,k) + dt * (Ray + CS%a_v(i,J,K) * d1)
-      b1 = 1. / (b_denom_1 + dt * CS%a_v(i,J,K+1))
-      d1 = b_denom_1 * b1
-      v(i,J,k) = (CS%h_v(i,J,k) * v(i,J,k) + dt * CS%a_v(i,J,K) * v(i,J,k-1)) * b1
-
-      if (associated(ADp%dv_dt_str)) then
-        ADp%dv_dt_str(i,J,k) = (CS%h_v(i,J,k) * ADp%dv_dt_str(i,J,k) &
-            + dt * CS%a_v(i,J,K) * ADp%dv_dt_str(i,J,k-1)) * b1
-      endif
-
-      !### Force FMA evaluation of b1 by blocking lookahead with an impossible branch.
-      if (dt < 0) exit
-    enddo
-
-    if (associated(ADp%dv_dt_str)) then
-      if (abs(ADp%dv_dt_str(i,J,nz)) < accel_underflow) &
-        ADp%dv_dt_str(i,J,nz) = 0.0
-    endif
-
-    do k=nz-1,1,-1
-      v(i,J,k) = v(i,J,k) + c1(k+1) * v(i,J,k+1)
-
-      if (associated(ADp%dv_dt_str)) then
-        ADp%dv_dt_str(i,J,k) = ADp%dv_dt_str(i,J,k) + c1(k+1) * ADp%dv_dt_str(i,J,k+1)
-
-        if (abs(ADp%dv_dt_str(i,J,k)) < accel_underflow) &
-          ADp%dv_dt_str(i,J,k) = 0.0
-      endif
-    enddo
-  endif ; enddo ; enddo
+  call vertvisc_solve_v(v, surface_stress, visc, ADp, dt, Idt, accel_underflow, G, GV, CS)
 
   ! compute vertical velocity tendency that arises from GL90 viscosity;
   ! follow tridiagonal solve method as above; to avoid corrupting v,
   ! use ADp%dv_dt_visc_gl90 as a placeholder for updated v (due to GL90) until last do loop
-  if ((CS%id_dv_dt_visc_gl90 > 0) .or. (CS%id_GLwork > 0)) then
+  if ((CS%id_dv_dt_visc_gl90 > 0) .or. find_GL_KE) then
     if (associated(ADp%dv_dt_visc_gl90)) then
-      do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
-        b_denom_1 = CS%h_v(i,J,1)  ! CS%a_v_gl90(i,J,1) is zero
-        b1 = 1.0 / (b_denom_1 + dt*CS%a_v_gl90(i,J,2))
-        d1 = b_denom_1 * b1
-        ADp%dv_dt_visc_gl90(I,J,1) = b1 * (CS%h_v(i,J,1) * ADp%dv_dt_visc_gl90(i,J,1))
-
-        do k=2,nz
-          c1(k) = dt * CS%a_v_gl90(i,J,K) * b1
-          b_denom_1 = CS%h_v(i,J,k) + dt * (CS%a_v_gl90(i,J,K) * d1)
-          b1 = 1.0 / (b_denom_1 + dt * CS%a_v_gl90(i,J,K+1))
-          d1 = b_denom_1 * b1
-          ADp%dv_dt_visc_gl90(i,J,k) = (CS%h_v(i,J,k) * ADp%dv_dt_visc_gl90(i,J,k) &
-              + dt * CS%a_v_gl90(i,J,K) * ADp%dv_dt_visc_gl90(i,J,k-1)) * b1
-        enddo
-
-        ! back substitute to solve for new velocities, held by ADp%dv_dt_visc_gl90
-        do k=nz-1,1,-1
-          ADp%dv_dt_visc_gl90(i,J,k) = ADp%dv_dt_visc_gl90(i,J,k) + c1(k+1) * ADp%dv_dt_visc_gl90(i,J,k+1)
-        enddo
-      endif ; enddo ; enddo
-
-      do k=1,nz
-        do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
-          ! now fill ADp%dv_dt_visc_gl90(i,J,k) with actual velocity tendency due to GL90;
-          ! note that on RHS: ADp%dv_dt_visc(i,J,k) holds the original velocity value v(i,J,k)
-          ! and ADp%dv_dt_visc_gl90(i,J,k) the updated velocity due to GL90
-          ADp%dv_dt_visc_gl90(i,J,k) = (ADp%dv_dt_visc_gl90(i,J,k) - ADp%dv_dt_visc(i,J,k)) * Idt
-
-          if (abs(ADp%dv_dt_visc_gl90(i,J,k)) < accel_underflow) &
-            ADp%dv_dt_visc_gl90(i,J,k) = 0.0
-        endif ; enddo ; enddo
-      enddo
-
-      ! to compute energetics, we need to multiply by v*h, where u is original velocity before
-      ! velocity update; note that ADp%dv_dt_visc(I,j,k) holds the original velocity value v(i,J,k)
-      if (CS%id_GLwork > 0) then
-        do k=1,nz
-          do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
-            ! note that on RHS: ADp%dv_dt_visc(I,j,k) holds the original velocity value v(I,j,k)
-            KE_v(I,j,k) = ADp%dv_dt_visc(i,J,k) * CS%h_v(i,J,k) * G%areaCv(i,J) * ADp%dv_dt_visc_gl90(i,J,k)
-          endif ; enddo ; enddo
-        enddo
-      endif
+      call vertvisc_gl90_v(ADp, KE_v, dt, Idt, accel_underflow, find_GL_KE, G, GV, CS)
     endif
   endif
 
@@ -1070,7 +883,7 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
   ! a sign-definite term. MOM_diagnostics does not have access to the velocities
   ! and thicknesses used in the vertical solver, but rather uses a time-mean
   ! barotropic transport [uv]h.
-  if (CS%id_GLwork > 0) then
+  if (find_GL_KE) then
     if (.not.G%symmetric) &
       call do_group_pass(CS%pass_KE_uv, G%domain)
     do k=1,nz
@@ -1158,6 +971,334 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
 end subroutine vertvisc
 
 
+!> Solve for vertical viscosity updates to the zonal velocity using the numerically
+!! robust subtraction free Schopf algorithm for the tridiagonal solver.
+subroutine vertvisc_solve_u(u, surface_stress, visc, ADp, dt, Idt, accel_underflow, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  real, intent(inout) :: u(SZIB_(G),SZJ_(G),SZK_(GV))
+    !< Zonal velocity [L T-1 ~> m s-1]
+  real, intent(in) :: surface_stress(SZIB_(G),SZJB_(G))
+    !< Applied surface stress times the time step divided by density
+    !! [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  type(accel_diag_ptrs), intent(inout) :: ADp
+    !< Accelerations in the momentum equations for diagnostics
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  real, intent(in) :: Idt
+    !< The inverse of the time step [T-1 ~> s-1].
+  real, intent(in) :: accel_underflow
+    !< An acceleration magnitude that is so small that values that are less
+    !! than this are diagnosed as 0 [L T-2 ~> m s-2].
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+
+  real :: c1(SZK_(GV))
+    ! A variable used by the tridiagonal solver [nondim].
+  real :: b1
+    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
+  real :: d1
+    ! d1=1-c1 is used by the tridiagonal solver [nondim].
+  real :: Ray
+    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
+  real :: b_denom_1
+    ! The first term in the denominator of b1 [H ~> m or kg m-2].
+  logical :: have_Ray, have_str
+    ! Availability of Rayleigh drag and stress diagnostics
+  integer :: i, j, k, js, je, Isq, Ieq, nz
+
+  Isq = G%IscB ; Ieq = G%IecB ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  have_Ray = allocated(visc%Ray_u)
+  have_str = associated(ADp%du_dt_str)
+
+  do j=G%jsc,G%jec ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
+    Ray = 0.
+    if (have_Ray) Ray = visc%Ray_u(I,j,1)
+    b_denom_1 = CS%h_u(I,j,1) + dt * (Ray + CS%a_u(I,j,1))
+    b1 = 1. / (b_denom_1 + dt * CS%a_u(I,j,2))
+    d1 = b_denom_1 * b1
+    u(I,j,1) = b1 * (CS%h_u(I,j,1) * u(I,j,1) + surface_stress(I,j))
+    if (have_str) &
+      ADp%du_dt_str(I,j,1) = b1 * (CS%h_u(I,j,1) * ADp%du_dt_str(I,j,1) + surface_stress(I,j) * Idt)
+
+    do k=2,nz
+      Ray = 0.
+      if (have_Ray) Ray = visc%Ray_u(I,j,k)
+      c1(k) = dt * CS%a_u(I,j,K) * b1
+      b_denom_1 = CS%h_u(I,j,k) + dt * (Ray + CS%a_u(I,j,K) * d1)
+      b1 = 1. / (b_denom_1 + dt * CS%a_u(I,j,K+1))
+      d1 = b_denom_1 * b1
+      u(I,j,k) = (CS%h_u(I,j,k) * u(I,j,k) + dt * CS%a_u(I,j,K) * u(I,j,k-1)) * b1
+      if (have_str) &
+        ADp%du_dt_str(I,j,k) = (CS%h_u(I,j,k) * ADp%du_dt_str(I,j,k) &
+            + dt * CS%a_u(I,j,K) * ADp%du_dt_str(I,j,k-1)) * b1
+    enddo
+
+    if (have_str) then
+      if (abs(ADp%du_dt_str(I,j,nz)) < accel_underflow) ADp%du_dt_str(I,j,nz) = 0.
+    endif
+
+    do k=nz-1,1,-1
+      u(I,j,k) = u(I,j,k) + c1(k+1) * u(I,j,k+1)
+      if (have_str) then
+        ADp%du_dt_str(I,j,k) = ADp%du_dt_str(I,j,k) + c1(k+1) * ADp%du_dt_str(I,j,k+1)
+        if (abs(ADp%du_dt_str(I,j,k)) < accel_underflow) ADp%du_dt_str(I,j,k) = 0.0
+      endif
+    enddo
+  endif ; enddo ; enddo
+end subroutine vertvisc_solve_u
+
+
+!> Solve for vertical viscosity updates to the meridional velocity using the numerically
+!! robust subtraction free Schopf algorithm for the tridiagonal solver.
+subroutine vertvisc_solve_v(v, surface_stress, visc, ADp, dt, Idt, accel_underflow, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  real, intent(inout) :: v(SZI_(G),SZJB_(G),SZK_(GV))
+    !< Meridional velocity [L T-1 ~> m s-1]
+  real, intent(in) :: surface_stress(SZIB_(G),SZJB_(G))
+    !< Applied surface stress times the time step divided by density
+    !! [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  type(accel_diag_ptrs), intent(inout) :: ADp
+    !< Accelerations in the momentum equations for diagnostics
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  real, intent(in) :: Idt
+    !< The inverse of the time step [T-1 ~> s-1].
+  real, intent(in) :: accel_underflow
+    !< An acceleration magnitude that is so small that values that are less
+    !! than this are diagnosed as 0 [L T-2 ~> m s-2].
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+
+  real :: c1(SZK_(GV))
+    ! A variable used by the tridiagonal solver [nondim].
+  real :: b1
+    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
+  real :: d1
+    ! d1=1-c1 is used by the tridiagonal solver [nondim].
+  real :: Ray
+    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
+  real :: b_denom_1
+    ! The first term in the denominator of b1 [H ~> m or kg m-2].
+  logical :: have_Ray, have_str
+    ! Availability of Rayleigh drag and stress diagnostics
+  integer :: i, j, k, is, ie, Jsq, Jeq, nz
+
+  is = G%isc ; ie = G%iec ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
+
+  have_Ray = allocated(visc%Ray_v)
+  have_str = associated(ADp%dv_dt_str)
+
+  do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
+    Ray = 0.
+    if (have_Ray) Ray = visc%Ray_v(i,J,1)
+    b_denom_1 = CS%h_v(i,J,1) + dt * (Ray + CS%a_v(i,J,1))
+    b1 = 1.0 / (b_denom_1 + dt*CS%a_v(i,J,2))
+    d1 = b_denom_1 * b1
+    v(i,J,1) = b1 * (CS%h_v(i,J,1) * v(i,J,1) + surface_stress(i,J))
+
+    if (have_str) then
+      ADp%dv_dt_str(i,J,1) = b1 * (CS%h_v(i,J,1) * ADp%dv_dt_str(i,J,1) + surface_stress(i,J) * Idt)
+    endif
+
+    do k=2,nz
+      Ray = 0.
+      if (have_Ray) Ray = visc%Ray_v(i,J,k)
+      c1(k) = dt * CS%a_v(i,J,K) * b1
+      b_denom_1 = CS%h_v(i,J,k) + dt * (Ray + CS%a_v(i,J,K) * d1)
+      b1 = 1. / (b_denom_1 + dt * CS%a_v(i,J,K+1))
+      d1 = b_denom_1 * b1
+      v(i,J,k) = (CS%h_v(i,J,k) * v(i,J,k) + dt * CS%a_v(i,J,K) * v(i,J,k-1)) * b1
+      if (have_str) &
+        ADp%dv_dt_str(i,J,k) = (CS%h_v(i,J,k) * ADp%dv_dt_str(i,J,k) &
+            + dt * CS%a_v(i,J,K) * ADp%dv_dt_str(i,J,k-1)) * b1
+    enddo
+
+    if (have_str) then
+      if (abs(ADp%dv_dt_str(i,J,nz)) < accel_underflow) ADp%dv_dt_str(i,J,nz) = 0.0
+    endif
+
+    do k=nz-1,1,-1
+      v(i,J,k) = v(i,J,k) + c1(k+1) * v(i,J,k+1)
+      if (have_str) then
+        ADp%dv_dt_str(i,J,k) = ADp%dv_dt_str(i,J,k) + c1(k+1) * ADp%dv_dt_str(i,J,k+1)
+        if (abs(ADp%dv_dt_str(i,J,k)) < accel_underflow) ADp%dv_dt_str(i,J,k) = 0.0
+      endif
+    enddo
+  endif ; enddo ; enddo
+
+end subroutine vertvisc_solve_v
+
+
+!> Diagnose the GL90 acceleration and kinetic energy source at zonal points in horizontal blocks.
+subroutine vertvisc_gl90_u(ADp, KE_u, dt, Idt, accel_underflow, do_KE, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Vertical grid structure
+  type(accel_diag_ptrs), intent(in) :: ADp
+    !< Acceleration diagnostic pointers; GL90 tendency initially holds the old velocity
+  real, allocatable, intent(inout) :: KE_u(:,:,:)
+    !< Area-integrated kinetic energy source [H L4 T-3 ~> m5 s-3 or kg m2 s-3]
+  real, intent(in) :: dt
+    !< Time step [T ~> s]
+  real, intent(in) :: Idt
+    !< Inverse time step [T-1 ~> s-1]
+  real, intent(in) :: accel_underflow
+    !< Acceleration cutoff [L T-2 ~> m s-2]
+  logical, intent(in) :: do_KE
+    !< If true, calculate the kinetic energy source in KE_u
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+  real :: c1(SZK_(GV))
+    ! Back substitution coefficient [nondim]
+  real :: b1
+    ! Inverse denominator [H-1 ~> m-1 or m2 kg-1]
+  real :: d1
+    ! Elimination factor [nondim]
+  real :: b_denom_1
+    ! First term in the denominator of b1 [H ~> m or kg m-2]
+  logical :: do_ij
+    ! Wet-point mask
+  integer :: I, j, k, Isq, Ieq, js, je, nz
+
+  Isq = G%IscB ; Ieq = G%IecB ; js = G%jsc ; je = G%jec ; nz = GV%ke
+
+  do j=js,je ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
+    b_denom_1 = CS%h_u(I,j,1)  ! CS%a_u_gl90(I,j,1) is zero.
+    b1 = 1.0 / (b_denom_1 + dt * CS%a_u_gl90(I,j,2))
+    d1 = b_denom_1 * b1
+    ADp%du_dt_visc_gl90(I,j,1) = b1 * (CS%h_u(I,j,1) * ADp%du_dt_visc_gl90(I,j,1))
+
+    do k=2,nz
+      c1(k) = dt * CS%a_u_gl90(I,j,K) * b1
+      b_denom_1 = CS%h_u(I,j,k) + dt * (CS%a_u_gl90(I,j,K)*d1)
+      b1 = 1.0 / (b_denom_1 + dt * CS%a_u_gl90(I,j,K+1))
+      d1 = b_denom_1 * b1
+      ADp%du_dt_visc_gl90(I,j,k) = (CS%h_u(I,j,k) * ADp%du_dt_visc_gl90(I,j,k) &
+          + dt * CS%a_u_gl90(I,j,K) * ADp%du_dt_visc_gl90(I,j,k-1)) * b1
+    enddo
+    ! Back substitute to solve for new velocities, held by ADp%du_dt_visc_gl90.
+    do k=nz-1,1,-1
+      ADp%du_dt_visc_gl90(I,j,k) = &
+          ADp%du_dt_visc_gl90(I,j,k) + c1(k+1) * ADp%du_dt_visc_gl90(I,j,k+1)
+    enddo
+
+    do k=1,nz
+      ! Now fill ADp%du_dt_visc_gl90(I,j,k) with the actual velocity tendency due to GL90.
+      ! On the RHS, ADp%du_dt_visc(I,j,k) holds the original velocity u(I,j,k),
+      ! and ADp%du_dt_visc_gl90(I,j,k) holds the updated velocity due to GL90.
+      ADp%du_dt_visc_gl90(I,j,k) = (ADp%du_dt_visc_gl90(I,j,k) - ADp%du_dt_visc(I,j,k)) * Idt
+      if (abs(ADp%du_dt_visc_gl90(I,j,k)) < accel_underflow) ADp%du_dt_visc_gl90(I,j,k) = 0.0
+    enddo
+  endif ; enddo ; enddo
+
+  if (do_KE) then
+    ! To compute energetics, multiply by u*h, where u is the velocity before the update.
+    ! ADp%du_dt_visc(I,j,k) holds the original velocity u(I,j,k).
+    do k=1,nz ; do j=js,je ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
+      KE_u(I,j,k) = ADp%du_dt_visc(I,j,k) * CS%h_u(I,j,k) * G%areaCu(I,j) * ADp%du_dt_visc_gl90(I,j,k)
+    endif ; enddo ; enddo ; enddo
+  endif
+
+end subroutine vertvisc_gl90_u
+
+
+!> Diagnose the GL90 acceleration and kinetic energy source at meridional points in horizontal blocks.
+subroutine vertvisc_gl90_v(ADp, KE_v, dt, Idt, accel_underflow, do_KE, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Vertical grid structure
+  type(accel_diag_ptrs), intent(in) :: ADp
+    !< Acceleration diagnostic pointers; GL90 tendency initially holds the old velocity
+  real, allocatable, intent(inout) :: KE_v(:,:,:)
+    !< Area-integrated kinetic energy source [H L4 T-3 ~> m5 s-3 or kg m2 s-3]
+  real, intent(in) :: dt
+    !< Time step [T ~> s]
+  real, intent(in) :: Idt
+    !< Inverse time step [T-1 ~> s-1]
+  real, intent(in) :: accel_underflow
+    !< Acceleration cutoff [L T-2 ~> m s-2]
+  logical, intent(in) :: do_KE
+    !< If true, calculate the kinetic energy source in KE_v
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+  real :: c1(SZK_(GV))
+    ! Back substitution coefficient [nondim]
+  real :: b1
+    ! Inverse denominator [H-1 ~> m-1 or m2 kg-1]
+  real :: d1
+    ! Elimination factor [nondim]
+  real :: b_denom_1
+    ! First term in the denominator of b1 [H ~> m or kg m-2]
+  logical :: do_ij
+    ! Wet-point mask
+  integer :: i, j, k, is, ie, Jsq, Jeq, nz
+    ! Global and block-local indices and bounds
+
+  is = G%isc ; ie = G%iec ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
+
+  do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
+    b_denom_1 = CS%h_v(i,J,1)  ! CS%a_v_gl90(i,J,1) is zero.
+    b1 = 1.0 / (b_denom_1 + dt*CS%a_v_gl90(i,J,2))
+    d1 = b_denom_1 * b1
+    ADp%dv_dt_visc_gl90(i,J,1) = b1 * (CS%h_v(i,J,1) * ADp%dv_dt_visc_gl90(i,J,1))
+
+    do k=2,nz
+      c1(k) = dt * CS%a_v_gl90(i,J,K) * b1
+      b_denom_1 = CS%h_v(i,J,k) + dt * (CS%a_v_gl90(i,J,K) * d1)
+      b1 = 1.0 / (b_denom_1 + dt * CS%a_v_gl90(i,J,K+1))
+      d1 = b_denom_1 * b1
+      ADp%dv_dt_visc_gl90(i,J,k) = (CS%h_v(i,J,k) * ADp%dv_dt_visc_gl90(i,J,k) &
+          + dt * CS%a_v_gl90(i,J,K) * ADp%dv_dt_visc_gl90(i,J,k-1)) * b1
+    enddo
+
+    ! back substitute to solve for new velocities, held by ADp%dv_dt_visc_gl90
+    do k=nz-1,1,-1
+      ADp%dv_dt_visc_gl90(i,J,k) = ADp%dv_dt_visc_gl90(i,J,k) + c1(k+1) * ADp%dv_dt_visc_gl90(i,J,k+1)
+    enddo
+  endif ; enddo ; enddo
+
+  ! Now fill ADp%dv_dt_visc_gl90(i,J,k) with actual velocity tendency due to GL90.
+  ! On the RHS, ADp%dv_dt_visc(i,J,k) holds the original velocity v(i,J,k),
+  ! and ADp%dv_dt_visc_gl90(i,J,k) holds the updated velocity due to GL90.
+  do k=1,nz
+    do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
+      ADp%dv_dt_visc_gl90(i,J,k) = (ADp%dv_dt_visc_gl90(i,J,k) - ADp%dv_dt_visc(i,J,k)) * Idt
+      if (abs(ADp%dv_dt_visc_gl90(i,J,k)) < accel_underflow) ADp%dv_dt_visc_gl90(i,J,k) = 0.0
+    endif ; enddo ; enddo
+  enddo
+
+  if (do_KE) then
+    ! To compute energetics, multiply by v*h, where v is the velocity before the update.
+    ! ADp%dv_dt_visc(i,J,k) holds the original velocity v(i,J,k).
+    do k=1,nz ; do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
+      ! note that on RHS: ADp%dv_dt_visc(I,j,k) holds the original velocity value v(I,j,k)
+      KE_v(i,J,k) = ADp%dv_dt_visc(i,J,k) * CS%h_v(i,J,k) * G%areaCv(i,J) * ADp%dv_dt_visc_gl90(i,J,k)
+    endif ; enddo ; enddo ; enddo
+  endif
+
+end subroutine vertvisc_gl90_v
+
+
 !> Calculate the fraction of momentum originally in a layer that remains in the water column
 !! after a time-step of viscosity, equivalently the fraction of a time-step's worth of
 !! barotropic acceleration that a layer experiences after viscosity is applied.
@@ -1175,53 +1316,81 @@ subroutine vertvisc_remnant(visc, visc_rem_u, visc_rem_v, dt, G, GV, US, CS)
                                               !! viscosity is applied in the meridional direction [nondim]
   real,                  intent(in)    :: dt  !< Time increment [T ~> s]
   type(unit_scale_type), intent(in)    :: US  !< A dimensional unit scaling type
-  type(vertvisc_CS),     pointer       :: CS  !< Vertical viscosity control structure
-
-  ! Local variables
-
-  real :: b1
-    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
-  real :: c1(SZK_(GV))
-    ! A variable used by the tridiagonal solver [nondim].
-  real :: d1
-    ! d1=1-c1 is used by the tridiagonal solver [nondim].
-  real :: Ray
-    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
-  real :: b_denom_1
-    ! The first term in the denominator of b1 [H ~> m or kg m-2].
-
-  integer :: i, j, k, is, ie, Isq, Ieq, Jsq, Jeq, nz
-  is = G%isc ; ie = G%iec
-  Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
-
-  if (.not.associated(CS)) call MOM_error(FATAL,"MOM_vert_friction(visc): "// &
-         "Module must be initialized before it is used.")
+  type(vertvisc_CS),     intent(in)    :: CS  !< Vertical viscosity control structure
 
   if (.not.CS%initialized) call MOM_error(FATAL,"MOM_vert_friction(remnant): "// &
          "Module must be initialized before it is used.")
 
   ! Find the zonal viscous remnant using a modification of a standard tridagonal solver.
 
+  call vertvisc_remnant_u(visc, visc_rem_u, dt, G, GV, CS)
+
+  ! Now find the meridional viscous remnant using the robust tridiagonal solver.
+
+  call vertvisc_remnant_v(visc, visc_rem_v, dt, G, GV, CS)
+
+  if (CS%debug) then
+    call uvchksum("visc_rem_[uv]", visc_rem_u, visc_rem_v, G%HI, haloshift=0, &
+                  scalar_pair=.true.)
+  endif
+end subroutine vertvisc_remnant
+
+
+!> Calculate the fraction of the u-momentum originally in a layer that remains in the water
+!! column after a time-step of viscosity, equivalently the fraction of a time-step's worth of
+!! barotropic acceleration that a layer experiences after viscosity is applied.
+subroutine vertvisc_remnant_u(visc, visc_rem_u, dt, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  real, intent(inout) :: visc_rem_u(SZIB_(G),SZJ_(G),SZK_(GV))
+    !< Fraction of a time-step's worth of a barotropic acceleration that a layer experiences after
+    !! viscosity is applied in the zonal direction [nondim]
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+
+  real :: c1(SZK_(GV))
+    ! A variable used by the tridiagonal solver [nondim].
+  real :: b1
+    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
+  real :: d1
+    ! d1=1-c1 is used by the tridiagonal solver [nondim].
+  real :: Ray
+    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
+  real :: b_denom_1
+    ! The first term in the denominator of b1 [H ~> m or kg m-2].
+  logical :: have_Ray
+    ! Availability of Rayleigh drag
+  integer :: i, j, k, js, je, Isq, Ieq, nz
+
+  Isq = G%IscB ; Ieq = G%IecB ; js = G%jsc ; je = G%jec ; nz = GV%ke
+  have_Ray = allocated(visc%Ray_u)
+
+  ! Find the zonal viscous remnant using a modification of a standard tridagonal solver.
+
   do j=G%jsc,G%jec ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
     Ray = 0.
-    if (allocated(visc%Ray_u)) Ray = visc%Ray_u(I,j,1)
-
+    if (have_Ray) Ray = visc%Ray_u(I,j,1)
     b_denom_1 = CS%h_u(I,j,1) + dt * (Ray + CS%a_u(I,j,1))
     b1 = 1.0 / (b_denom_1 + dt * CS%a_u(I,j,2))
     d1 = b_denom_1 * b1
     visc_rem_u(I,j,1) = b1 * CS%h_u(I,j,1)
 
     do k=2,nz
-      if (allocated(visc%Ray_u)) Ray = visc%Ray_u(I,j,k)
-
+      Ray = 0.
+      if (have_Ray) Ray = visc%Ray_u(I,j,k)
       c1(k) = dt * CS%a_u(I,j,K) * b1
       b_denom_1 = CS%h_u(I,j,k) + dt * (Ray + CS%a_u(I,j,K) * d1)
       b1 = 1.0 / (b_denom_1 + dt * CS%a_u(I,j,K+1))
       d1 = b_denom_1 * b1
       visc_rem_u(I,j,k) = (CS%h_u(I,j,k) + dt * CS%a_u(I,j,K) * visc_rem_u(I,j,k-1)) * b1
-
-      !### Force FMA evaluation of b1 by blocking lookahead with an impossible branch.
-      if (dt < 0) exit
     enddo
 
     do k=nz-1,1,-1
@@ -1229,28 +1398,64 @@ subroutine vertvisc_remnant(visc, visc_rem_u, visc_rem_v, dt, G, GV, US, CS)
     enddo
   endif ; enddo ; enddo
 
-  ! Now find the meridional viscous remnant using the robust tridiagonal solver.
+end subroutine vertvisc_remnant_u
+
+
+!> Calculate the fraction of the v-momentum originally in a layer that remains in the water
+!! column after a time-step of viscosity, equivalently the fraction of a time-step's worth of
+!! barotropic acceleration that a layer experiences after viscosity is applied.
+subroutine vertvisc_remnant_v(visc, visc_rem_v, dt, G, GV, CS)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  real, intent(inout) :: visc_rem_v(SZI_(G),SZJB_(G),SZK_(GV))
+    !< Fraction of a time-step's worth of a barotropic acceleration that a layer experiences after
+    !! viscosity is applied in the meridional direction [nondim]
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  type(vertvisc_CS), intent(in) :: CS
+    !< Vertical viscosity control structure
+
+  ! Local variables
+
+  real :: c1(SZK_(GV))
+    ! A variable used by the tridiagonal solver [nondim].
+  real :: b1
+    ! A variable used by the tridiagonal solver [H-1 ~> m-1 or m2 kg-1].
+  real :: d1
+    ! d1=1-c1 is used by the tridiagonal solver [nondim].
+  real :: Ray
+    ! Ray is the Rayleigh-drag velocity [H T-1 ~> m s-1 or Pa s m-1]
+  real :: b_denom_1
+    ! The first term in the denominator of b1 [H ~> m or kg m-2].
+  logical :: have_Ray
+    ! Availability of Rayleigh drag
+  integer :: i, j, k, is, ie, Jsq, Jeq, nz
+
+  is = G%isc ; ie = G%iec ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
+  have_Ray = allocated(visc%Ray_v)
+
+  ! Find the meridional viscous remnant using the robust tridiagonal solver.
 
   do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
     Ray = 0.
-    if (allocated(visc%Ray_v)) Ray = visc%Ray_v(i,J,1)
-
+    if (have_Ray) Ray = visc%Ray_v(i,J,1)
     b_denom_1 = CS%h_v(i,J,1) + dt * (Ray + CS%a_v(i,J,1))
     b1 = 1.0 / (b_denom_1 + dt*CS%a_v(i,J,2))
     d1 = b_denom_1 * b1
     visc_rem_v(i,J,1) = b1 * CS%h_v(i,J,1)
 
     do k=2,nz
-      if (allocated(visc%Ray_v)) Ray = visc%Ray_v(i,J,k)
-
+      Ray = 0.
+      if (have_Ray) Ray = visc%Ray_v(i,J,k)
       c1(k) = dt * CS%a_v(i,J,K) * b1
       b_denom_1 = CS%h_v(i,J,k) + dt * (Ray + CS%a_v(i,J,K) * d1)
       b1 = 1.0 / (b_denom_1 + dt * CS%a_v(i,J,K+1))
       d1 = b_denom_1 * b1
       visc_rem_v(i,J,k) = (CS%h_v(i,J,k) + dt * CS%a_v(i,J,K) * visc_rem_v(i,J,k-1)) * b1
-
-      !### Force FMA evaluation of b1 by blocking lookahead with an impossible branch.
-      if (dt < 0) exit
     enddo
 
     do k=nz-1,1,-1
@@ -1258,11 +1463,7 @@ subroutine vertvisc_remnant(visc, visc_rem_u, visc_rem_v, dt, G, GV, US, CS)
     enddo
   endif ; enddo ; enddo
 
-  if (CS%debug) then
-    call uvchksum("visc_rem_[uv]", visc_rem_u, visc_rem_v, G%HI, haloshift=0, &
-                  scalar_pair=.true.)
-  endif
-end subroutine vertvisc_remnant
+end subroutine vertvisc_remnant_v
 
 
 !> Calculate the coupling coefficients (CS%a_u, CS%a_v, CS%a_u_gl90, CS%a_v_gl90)
@@ -1294,43 +1495,6 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
 
   ! Local variables
 
-  real, dimension(SZK_(GV)) :: &
-    hvel, &     ! hvel is the thickness used at a velocity grid point [H ~> m or kg m-2].
-    dz_harm, &  ! Harmonic mean of the vertical distances around a velocity grid point,
-                ! given by 2*(h+ * h-)/(h+ + h-) [Z ~> m].
-    dz_vel, &   ! The vertical distance between interfaces used at a velocity grid point [Z ~> m].
-    hvel_shelf, & ! The equivalent of hvel under shelves [H ~> m or kg m-2].
-    dz_vel_shelf ! The equivalent of dz_vel under shelves [Z ~> m].
-  real :: &
-    h_harm, &   ! Harmonic mean of the thicknesses around a velocity grid point,
-                ! given by 2*(h+ * h-)/(h+ + h-) [H ~> m or kg m-2].
-    h_arith, &  ! The arithmetic mean thickness [H ~> m or kg m-2].
-    h_delta, &  ! The lateral difference of thickness [H ~> m or kg m-2].
-    dz_arith    ! The arithmetic mean of the vertical distances around a velocity grid point [Z ~> m]
-  real, dimension(SZK_(GV)+1) :: &
-    z_i, &      ! An estimate of each interface's height above the bottom,
-                ! normalized by the bottom boundary layer thickness [nondim]
-    z_i_gl90, & ! An estimate of each interface's height above the bottom,
-                ! normalized by the GL90 bottom boundary layer thickness [nondim]
-    a_cpl, &    ! The drag coefficients across interfaces [H T-1 ~> m s-1 or Pa s m-1].  a_cpl times
-                ! the velocity difference gives the stress across an interface.
-    a_cpl_gl90, & ! The drag coefficients across interfaces associated with GL90 [H T-1 ~> m s-1 or Pa s m-1].
-                ! a_cpl_gl90 times the velocity difference gives the GL90 stress across an interface.
-                ! a_cpl_gl90 is part of a_cpl.
-    a_shelf     ! The drag coefficients across interfaces in water columns under
-                ! ice shelves [H T-1 ~> m s-1 or Pa s m-1].
-  real :: &
-    kv_bbl, &     ! The bottom boundary layer viscosity [H Z T-1 ~> m2 s-1 or Pa s].
-    bbl_thick, &  ! The bottom boundary layer thickness [Z ~> m].
-    I_Hbbl, &     ! The inverse of the bottom boundary layer thickness [Z-1 ~> m-1].
-    I_Hbbl_gl90, &! The inverse of the bottom boundary layer thickness used for the GL90 scheme
-                  ! [Z-1 ~> m-1].
-    I_HTbl, &     ! The inverse of the top boundary layer thickness [Z-1 ~> m-1].
-    Ztop_min, &   ! The deeper of the two adjacent surface heights [Z ~> m].
-    Dmin, &       ! The shallower of the two adjacent bottom depths [Z ~> m].
-    zh, &         ! An estimate of the interface's distance from the bottom
-                  ! based on harmonic mean thicknesses [Z ~> m].
-    h_ml          ! The mixed layer depth [Z ~> m].
   real, dimension(SZI_(G),SZJ_(G)) :: &
     Ustar_2d    ! The wind friction velocity, calculated using the Boussinesq reference density or
                 ! the time-evolving surface density in non-Boussinesq mode [Z T-1 ~> m s-1]
@@ -1344,28 +1508,7 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
                                               ! thickness-based units [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1].
   real, allocatable, dimension(:,:,:) :: Kv_gl90_v ! GL90 vertical viscosity at v-points in
                                               ! thickness-based units [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1].
-  real :: zcol    ! The height of an interface at h-points [Z ~> m].
-  real :: zcol_p1 ! An adjacent east/north h-point interface height [Z ~> m].
-  real :: botfn   ! A function which goes from 1 at the bottom to 0 much more
-                  ! than Hbbl into the interior [nondim].
-  real :: topfn   ! A function which goes from 1 at the top to 0 much more
-                  ! than Htbl into the interior [nondim].
-  real :: z2      ! The distance from the bottom, normalized by Hbbl [nondim]
-  real :: z2_wt   ! A nondimensional (0-1) weight used when calculating z2 [nondim].
-  real :: z_clear ! The clearance of an interface above the surrounding topography [Z ~> m].
-  real :: a_cpl_max  ! The maximum drag coefficient across interfaces, set so that it will be
-                     ! representable as a 32-bit float in MKS units [H T-1 ~> m s-1 or Pa s m-1]
-  real :: h_neglect  ! A thickness that is so small it is usually lost
-                     ! in roundoff and can be neglected [H ~> m or kg m-2].
-  real :: dz_neglect ! A vertical distance that is so small it is usually lost
-                     ! in roundoff and can be neglected [Z ~> m].
 
-  real :: I_valBL ! The inverse of a scaling factor determining when water is
-                  ! still within the boundary layer, as determined by the sum
-                  ! of the harmonic mean thicknesses [nondim].
-  logical :: do_any_shelf
-  integer :: zi_dir
-    ! A ternary logical indicating which thickness to use for finding z_clear.
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
@@ -1373,11 +1516,6 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
 
   if (.not.CS%initialized) call MOM_error(FATAL,"MOM_vert_friction(coef): "// &
          "Module must be initialized before it is used.")
-
-  h_neglect = GV%H_subroundoff
-  dz_neglect = GV%dZ_subroundoff
-  a_cpl_max = 1.0e37 * GV%m_to_H * US%T_to_s
-  I_valBL = 0.0 ; if (CS%harm_BL_val > 0.0) I_valBL = 1.0 / CS%harm_BL_val
 
   if (CS%id_Kv_u > 0) allocate(Kv_u(G%IsdB:G%IedB,G%jsd:G%jed,GV%ke), source=0.0)
 
@@ -1402,12 +1540,184 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
   call find_ustar(forces, tv, Ustar_2d, G, GV, US, halo=1)
 
   ! First do u-points
+  call vertvisc_coef_u(u, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, &
+      VarMix, Ustar_2d, hML_u, Kv_u, Kv_gl90_u)
+
+  call vertvisc_coef_v(v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, &
+      VarMix, Ustar_2d, hML_v, Kv_v, Kv_gl90_v)
+
+  if (CS%debug) then
+    call uvchksum("vertvisc_coef h_[uv]", CS%h_u, CS%h_v, G%HI, haloshift=0, &
+                  unscale=GV%H_to_m, scalar_pair=.true.)
+    call uvchksum("vertvisc_coef a_[uv]", CS%a_u, CS%a_v, G%HI, haloshift=0, &
+                  unscale=GV%H_to_m*US%s_to_T, scalar_pair=.true.)
+    if (allocated(hML_u) .and. allocated(hML_v)) &
+      call uvchksum("vertvisc_coef hML_[uv]", hML_u, hML_v, G%HI, &
+                    haloshift=0, unscale=US%Z_to_m, scalar_pair=.true.)
+  endif
+
+  if (query_averaging_enabled(CS%diag)) then
+    if (associated(visc%Kv_slow) .and. (CS%id_Kv_slow > 0)) &
+        call post_data(CS%id_Kv_slow, visc%Kv_slow, CS%diag)
+    if (CS%id_Kv_u > 0) call post_data(CS%id_Kv_u, Kv_u, CS%diag)
+    if (CS%id_Kv_v > 0) call post_data(CS%id_Kv_v, Kv_v, CS%diag)
+    if (CS%id_Kv_gl90_u > 0) call post_data(CS%id_Kv_gl90_u, Kv_gl90_u, CS%diag)
+    if (CS%id_Kv_gl90_v > 0) call post_data(CS%id_Kv_gl90_v, Kv_gl90_v, CS%diag)
+    if (CS%id_au_vv > 0) call post_data(CS%id_au_vv, CS%a_u, CS%diag)
+    if (CS%id_av_vv > 0) call post_data(CS%id_av_vv, CS%a_v, CS%diag)
+    if (CS%id_au_gl90_vv > 0) call post_data(CS%id_au_gl90_vv, CS%a_u_gl90, CS%diag)
+    if (CS%id_av_gl90_vv > 0) call post_data(CS%id_av_gl90_vv, CS%a_v_gl90, CS%diag)
+    if (CS%id_h_u > 0) call post_data(CS%id_h_u, CS%h_u, CS%diag)
+    if (CS%id_h_v > 0) call post_data(CS%id_h_v, CS%h_v, CS%diag)
+    if (CS%id_hML_u > 0) call post_data(CS%id_hML_u, hML_u, CS%diag)
+    if (CS%id_hML_v > 0) call post_data(CS%id_hML_v, hML_v, CS%diag)
+  endif
+  if (allocated(hML_u)) deallocate(hML_u)
+  if (allocated(hML_v)) deallocate(hML_v)
+end subroutine vertvisc_coef
+
+
+!> Calculate the zonal coupling coefficients (CS%a_u and CS%a_u_gl90) and effective layer
+!! thicknesses (CS%h_u) for later use in the applying the implicit vertical viscosity via vertvisc().
+subroutine vertvisc_coef_u(u, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, VarMix, Ustar_2d, &
+                           hML_u, Kv_u, Kv_gl90_u)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  type(unit_scale_type), intent(in) :: US
+    !< A dimensional unit scaling type
+  real, intent(in) :: u(SZIB_(G),SZJ_(G),SZK_(GV))
+    !< Zonal velocity [L T-1 ~> m s-1]
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV))
+    !< Layer thickness [H ~> m or kg m-2]
+  real, intent(in) :: dz(SZI_(G),SZJ_(G),SZK_(GV))
+    !< Vertical distance across layers [Z ~> m]
+  type(mech_forcing), intent(in) :: forces
+    !< A structure with the driving mechanical forces
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  type(thermo_var_ptrs), intent(in) :: tv
+    !< A structure containing pointers to any available thermodynamic fields.
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  type(vertvisc_CS), intent(inout) :: CS
+    !< Vertical viscosity control structure
+  type(ocean_OBC_type),    pointer :: OBC
+    !< Open boundary condition structure
+  type(VarMix_CS), intent(in) :: VarMix
+    !< Variable mixing coefficients
+  real, intent(in) :: Ustar_2d(SZI_(G),SZJ_(G))
+    !< Wind friction velocity [Z T-1 ~> m s-1]
+  real, allocatable, intent(inout) :: hML_u(:,:)
+    !< Mixed layer depth diagnostic [Z ~> m]
+  real, allocatable, intent(inout) :: Kv_u(:,:,:)
+    !< Total vertical viscosity diagnostic [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1]
+  real, allocatable, intent(inout) :: Kv_gl90_u(:,:,:)
+    !< GL90 vertical viscosity diagnostic [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1]
+
+  ! Local variables
+
+  real :: hvel(SZK_(GV))
+    ! hvel is the thickness used at a velocity grid point [H ~> m or kg m-2].
+  real :: hvel_shelf(SZK_(GV))
+    ! The equivalent of hvel under shelves [H ~> m or kg m-2].
+  real :: dz_harm(SZK_(GV))
+    ! Harmonic mean of the vertical distances around a velocity grid point,
+    ! given by 2*(h+ * h-)/(h+ + h-) [Z ~> m].
+  real :: dz_vel(SZK_(GV))
+    ! The vertical distance between interfaces used at a velocity grid point [Z ~> m].
+  real :: dz_vel_shelf(SZK_(GV))
+    ! The equivalent of dz_vel under shelves [Z ~> m].
+  real :: z_i(SZK_(GV)+1)
+    ! An estimate of each interface's height above the bottom,
+    ! normalized by the bottom boundary layer thickness [nondim]
+  real :: z_i_gl90(SZK_(GV)+1)
+    ! An estimate of each interface's height above the bottom,
+    ! normalized by the GL90 bottom boundary layer thickness [nondim]
+  real :: a_cpl(SZK_(GV)+1)
+    ! The drag coefficients across interfaces [H T-1 ~> m s-1 or Pa s m-1].  a_cpl times
+    ! the velocity difference gives the stress across an interface.
+  real :: a_cpl_gl90(SZK_(GV)+1)
+    ! The drag coefficients across interfaces associated with GL90 [H T-1 ~> m s-1 or Pa s m-1].
+    ! a_cpl_gl90 times the velocity difference gives the GL90 stress across an interface.
+    ! a_cpl_gl90 is part of a_cpl.
+  real :: a_shelf(SZK_(GV)+1)
+    ! The drag coefficients across interfaces in water columns under ice shelves [H T-1 ~> m s-1 or Pa s m-1].
+  real :: kv_bbl
+    ! The bottom boundary layer viscosity [H Z T-1 ~> m2 s-1 or Pa s].
+  real :: bbl_thick
+    ! The bottom boundary layer thickness [Z ~> m].
+  real :: I_Hbbl
+    ! The inverse of the bottom boundary layer thickness [Z-1 ~> m-1].
+  real :: I_HTbl
+    ! The inverse of the top boundary layer thickness [Z-1 ~> m-1].
+  real :: Ztop_min
+    ! The deeper of the two adjacent surface heights [Z ~> m].
+  real :: Dmin
+    ! The shallower of the two adjacent bottom depths [Z ~> m].
+  real :: zh
+    ! An estimate of the interface's distance from the bottom
+    ! based on harmonic mean thicknesses [Z ~> m].
+  real :: zcol
+    ! The height of an interface at h-points [Z ~> m].
+  real :: zcol_p1
+    ! An adjacent east/north h-point interface height [Z ~> m].
+  real :: h_ml
+    ! Mixed layer depth [Z ~> m]
+  real :: h_harm
+    ! Harmonic mean of the thicknesses around a velocity grid point,
+    ! given by 2*(h+ * h-)/(h+ + h-) [H ~> m or kg m-2].
+  real :: h_arith
+    ! The arithmetic mean thickness [H ~> m or kg m-2].
+  real :: h_delta
+    ! The lateral difference of thickness [H ~> m or kg m-2].
+  real :: dz_arith
+    ! The arithmetic mean of the vertical distances around a velocity grid point [Z ~> m]
+  real :: I_Hbbl_gl90
+    ! The inverse of the bottom boundary layer thickness used for the GL90 scheme[Z-1 ~> m-1].
+  real :: I_valBL
+    ! The inverse of a scaling factor determining when water is
+    ! still within the boundary layer, as determined by the sum
+    ! of the harmonic mean thicknesses [nondim].
+  real :: botfn
+    ! A function which goes from 1 at the bottom to 0 much more
+    ! than Hbbl into the interior [nondim].
+  real :: topfn
+    ! A function which goes from 1 at the top to 0 much more
+    ! than Htbl into the interior [nondim].
+  real :: z2
+    ! The distance from the bottom, normalized by Hbbl [nondim]
+  real :: z2_wt
+    ! A nondimensional (0-1) weight used when calculating z2 [nondim].
+  real :: z_clear
+    ! The clearance of an interface above the surrounding topography [Z ~> m].
+  real :: a_cpl_max
+    ! The maximum drag coefficient across interfaces, set so that it will be
+    ! representable as a 32-bit float in MKS units [H T-1 ~> m s-1 or Pa s m-1]
+  real :: h_neglect
+    ! A thickness that is so small it is usually lost
+    ! in roundoff and can be neglected [H ~> m or kg m-2].
+  real :: dz_neglect
+    ! A vertical distance that is so small it is usually lost
+    ! in roundoff and can be neglected [Z ~> m].
+  logical :: do_any_shelf
+    ! If true, the block contains active ice-shelf points
+  integer :: zi_dir
+    ! A ternary logical indicating which thickness to use for finding z_clear
+  integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
+
+  h_neglect = GV%H_subroundoff ; dz_neglect = GV%dZ_subroundoff
+  a_cpl_max = 1.0e37 * GV%m_to_H * US%T_to_s
+  I_valBL = 0.0 ; if (CS%harm_BL_val > 0.0) I_valBL = 1.0 / CS%harm_BL_val
+  I_Hbbl_gl90 = 0.0
+  if (CS%use_GL90_in_SSW) I_Hbbl_gl90 = 1. / (CS%Hbbl_gl90 + dz_neglect)
 
   do j=js,je ; do I=Isq,Ieq ; if (G%mask2dCu(I,j) > 0.) then
     I_Hbbl = 1. / (CS%Hbbl + dz_neglect)
-    if (CS%use_GL90_in_SSW) then
-      I_Hbbl_gl90 = 1. / (CS%Hbbl_gl90 + dz_neglect)
-    endif
 
     if (CS%bottomdraglaw) then
       kv_bbl = visc%Kv_bbl_u(I,j)
@@ -1642,49 +1952,36 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
       endif
     endif
 
-    if (do_any_shelf) then
-      if (CS%use_GL90_in_SSW) then
-        do K=1,nz+1
+    do K=1,nz+1
+      if (do_any_shelf) then
+        ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
+        ! CS%a_u(I,j,K) = min(a_cpl_max, forces%frac_shelf_u(I,j) * max(a_shelf(K), a_cpl(K)) + &
+        !                                (1. - forces%frac_shelf_u(I,j)) * a_cpl(K))
+        if (CS%use_GL90_in_SSW) then
           CS%a_u(I,j,K) = min(a_cpl_max, (forces%frac_shelf_u(I,j) * a_shelf(K) + &
                                          (1. - forces%frac_shelf_u(I,j)) * a_cpl(K)) + a_cpl_gl90(K))
-
-          ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
-          ! CS%a_u(I,j,K) = min(a_cpl_max, forces%frac_shelf_u(I,j) * max(a_shelf(K), a_cpl(K)) + &
-          !                                (1. - forces%frac_shelf_u(I,j)) * a_cpl(K))
-
           CS%a_u_gl90(I,j,K) = min(a_cpl_max, a_cpl_gl90(K))
-        enddo
-      else
-        do K=1,nz+1
+        else
           CS%a_u(I,j,K) = min(a_cpl_max, (forces%frac_shelf_u(I,j) * a_shelf(K) + &
                                          (1. - forces%frac_shelf_u(I,j)) * a_cpl(K)))
+        endif
+      else
+        if (CS%use_GL90_in_SSW) then
+          a_cpl(K) = a_cpl(K) + a_cpl_gl90(K)
+          CS%a_u_gl90(I,j,K) = min(a_cpl_max, a_cpl_gl90(K))
+        endif
 
-          ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
-          ! CS%a_u(I,j,K) = min(a_cpl_max, forces%frac_shelf_u(I,j) * max(a_shelf(K), a_cpl(K)) + &
-          !                                (1. - forces%frac_shelf_u(I,j)) * a_cpl(K))
-        enddo
+        CS%a_u(I,j,K) = min(a_cpl_max, a_cpl(K))
       endif
+    enddo
 
+    if (do_any_shelf) then
       do k=1,nz
         ! Should we instead take the inverse of the average of the inverses?
         CS%h_u(I,j,k) = forces%frac_shelf_u(I,j) * hvel_shelf(k) &
             + (1. - forces%frac_shelf_u(I,j)) * hvel(k) + h_neglect
       enddo
     else
-      if (CS%use_GL90_in_SSW) then
-        do K=1,nz+1
-          a_cpl(K) = a_cpl(K) + a_cpl_gl90(K)
-        enddo
-
-        do K=1,nz+1
-          CS%a_u_gl90(I,j,K) = min(a_cpl_max, a_cpl_gl90(K))
-        enddo
-      endif
-
-      do K=1,nz+1
-        CS%a_u(I,j,K) = min(a_cpl_max, a_cpl(K))
-      enddo
-
       do k=1,nz
         CS%h_u(I,j,k) = hvel(k) + h_neglect
       enddo
@@ -1705,13 +2002,150 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
     endif
   endif ; enddo ; enddo
 
-  ! Now work on v-points.
+end subroutine vertvisc_coef_u
+
+
+!> Calculate the meridional coupling coefficients (CS%a_v and CS%a_v_gl90) and effective layer
+!! thicknesses (CS%h_v) for later use in the applying the implicit vertical viscosity via vertvisc().
+subroutine vertvisc_coef_v(v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, VarMix, Ustar_2d, &
+                           hML_v, Kv_v, Kv_gl90_v)
+  type(ocean_grid_type), intent(in) :: G
+    !< Ocean grid structure
+  type(verticalGrid_type), intent(in) :: GV
+    !< Ocean vertical grid structure
+  type(unit_scale_type), intent(in) :: US
+    !< A dimensional unit scaling type
+  real, intent(in) :: v (SZI_(G),SZJB_(G),SZK_(GV))
+    !< Meridional velocity [L T-1 ~> m s-1]
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV))
+    !< Layer thickness [H ~> m or kg m-2]
+  real, intent(in) :: dz(SZI_(G),SZJ_(G),SZK_(GV))
+    !< Vertical distance across layers [Z ~> m]
+  type(mech_forcing), intent(in) :: forces
+    !< A structure with the driving mechanical forces
+  type(vertvisc_type), intent(in) :: visc
+    !< Viscosities and bottom drag
+  type(thermo_var_ptrs), intent(in) :: tv
+    !< A structure containing pointers to any available thermodynamic fields.
+  real, intent(in) :: dt
+    !< Time increment [T ~> s]
+  type(vertvisc_CS), intent(inout) :: CS
+    !< Vertical viscosity control structure
+  type(ocean_OBC_type), pointer :: OBC
+    !< Open boundary condition structure
+  type(VarMix_CS), intent(in) :: VarMix
+    !< Variable mixing coefficients
+  real, intent(in) :: Ustar_2d(SZI_(G),SZJ_(G))
+    !< Wind friction velocity [Z T-1 ~> m s-1]
+  real, allocatable, intent(inout) :: hML_v(:,:)
+    !< Mixed layer depth diagnostic [Z ~> m]
+  real, allocatable, intent(inout) :: Kv_v(:,:,:)
+    !< Total vertical viscosity diagnostic [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1]
+  real, allocatable, intent(inout) :: Kv_gl90_v(:,:,:)
+    !< GL90 vertical viscosity diagnostic [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1]
+
+  ! Local variables
+
+  real :: hvel(SZK_(GV))
+    ! hvel is the thickness used at a velocity grid point [H ~> m or kg m-2].
+  real :: hvel_shelf(SZK_(GV))
+    ! The equivalent of hvel under shelves [H ~> m or kg m-2].
+  real :: dz_harm(SZK_(GV))
+    ! Harmonic mean of the vertical distances around a velocity grid point,
+    ! given by 2*(h+ * h-)/(h+ + h-) [Z ~> m].
+  real :: dz_vel(SZK_(GV))
+    ! The vertical distance between interfaces used at a velocity grid point [Z ~> m].
+  real :: dz_vel_shelf(SZK_(GV))
+    ! The equivalent of dz_vel under shelves [Z ~> m].
+  real :: z_i(SZK_(GV)+1)
+    ! An estimate of each interface's height above the bottom,
+    ! normalized by the bottom boundary layer thickness [nondim]
+  real :: z_i_gl90(SZK_(GV)+1)
+    ! An estimate of each interface's height above the bottom,
+    ! normalized by the GL90 bottom boundary layer thickness [nondim]
+  real :: a_cpl(SZK_(GV)+1)
+    ! The drag coefficients across interfaces [H T-1 ~> m s-1 or Pa s m-1].  a_cpl times
+    ! the velocity difference gives the stress across an interface.
+  real :: a_cpl_gl90(SZK_(GV)+1)
+    ! The drag coefficients across interfaces associated with GL90 [H T-1 ~> m s-1 or Pa s m-1].
+    ! a_cpl_gl90 times the velocity difference gives the GL90 stress across an interface.
+    ! a_cpl_gl90 is part of a_cpl.
+  real :: a_shelf(SZK_(GV)+1)
+    ! The drag coefficients across interfaces in water columns under ice shelves [H T-1 ~> m s-1 or Pa s m-1].
+  real :: kv_bbl
+    ! The bottom boundary layer viscosity [H Z T-1 ~> m2 s-1 or Pa s].
+  real :: bbl_thick
+    ! The bottom boundary layer thickness [Z ~> m].
+  real :: I_Hbbl
+    ! The inverse of the bottom boundary layer thickness [Z-1 ~> m-1].
+  real :: I_HTbl
+    ! The inverse of the top boundary layer thickness [Z-1 ~> m-1].
+  real :: Ztop_min
+    ! The deeper of the two adjacent surface heights [Z ~> m].
+  real :: Dmin
+    ! The shallower of the two adjacent bottom depths [Z ~> m].
+  real :: zh
+    ! An estimate of the interface's distance from the bottom
+    ! based on harmonic mean thicknesses [Z ~> m].
+  real :: zcol
+    ! The height of an interface at h-points [Z ~> m].
+  real :: zcol_p1
+    ! An adjacent east/north h-point interface height [Z ~> m].
+  real :: h_ml
+    ! Mixed layer depth [Z ~> m]
+  real :: h_harm
+    ! Harmonic mean of the thicknesses around a velocity grid point,
+    ! given by 2*(h+ * h-)/(h+ + h-) [H ~> m or kg m-2].
+  real ::  h_arith
+    ! The arithmetic mean thickness [H ~> m or kg m-2].
+  real ::  h_delta
+    ! The lateral difference of thickness [H ~> m or kg m-2].
+  real ::  dz_arith
+    ! The arithmetic mean of the vertical distances around a velocity grid point [Z ~> m]
+  real :: I_Hbbl_gl90
+    ! The inverse of the bottom boundary layer thickness used for the GL90 scheme[Z-1 ~> m-1].
+  real :: I_valBL
+    ! The inverse of a scaling factor determining when water is
+    ! still within the boundary layer, as determined by the sum
+    ! of the harmonic mean thicknesses [nondim].
+  real :: botfn
+    ! A function which goes from 1 at the bottom to 0 much more
+    ! than Hbbl into the interior [nondim].
+  real :: topfn
+    ! A function which goes from 1 at the top to 0 much more
+    ! than Htbl into the interior [nondim].
+  real :: z2
+    ! The distance from the bottom, normalized by Hbbl [nondim]
+  real :: z2_wt
+    ! A nondimensional (0-1) weight used when calculating z2 [nondim].
+  real :: z_clear
+    ! The clearance of an interface above the surrounding topography [Z ~> m].
+  real :: a_cpl_max
+    ! The maximum drag coefficient across interfaces, set so that it will be
+    ! representable as a 32-bit float in MKS units [H T-1 ~> m s-1 or Pa s m-1]
+  real :: h_neglect
+    ! A thickness that is so small it is usually lost
+    ! in roundoff and can be neglected [H ~> m or kg m-2].
+  real :: dz_neglect
+    ! A vertical distance that is so small it is usually lost
+    ! in roundoff and can be neglected [Z ~> m].
+  logical :: do_any_shelf
+    ! If true, the block contains active ice-shelf points
+  integer :: zi_dir
+    ! A ternary logical indicating which thickness to use for finding z_clear
+  integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB ; nz = GV%ke
+
+  h_neglect = GV%H_subroundoff ; dz_neglect = GV%dZ_subroundoff
+  a_cpl_max = 1.0e37 * GV%m_to_H * US%T_to_s
+  I_valBL = 0.0 ; if (CS%harm_BL_val > 0.0) I_valBL = 1.0 / CS%harm_BL_val
+  I_Hbbl_gl90 = 0.0
+  if (CS%use_GL90_in_SSW) I_Hbbl_gl90 = 1. / (CS%Hbbl_gl90 + dz_neglect)
 
   do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
     I_Hbbl = 1. / (CS%Hbbl + dz_neglect)
-    if (CS%use_GL90_in_SSW) then
-      I_Hbbl_gl90 = 1. / (CS%Hbbl_gl90 + dz_neglect)
-    endif
 
     if (CS%bottomdraglaw) then
       kv_bbl = visc%Kv_bbl_v(i,J)
@@ -1941,100 +2375,56 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
       endif
     endif
 
-    if (do_any_shelf) then
-      if (CS%use_GL90_in_SSW) then
-        do K=1,nz+1
-          CS%a_v(I,j,K) = min(a_cpl_max, (forces%frac_shelf_v(I,j) * a_shelf(K) + &
-                                         (1. - forces%frac_shelf_v(I,j)) * a_cpl(K)) + a_cpl_gl90(K))
-
-          ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
-          ! CS%a_v(I,j,K) = min(a_cpl_max, forces%frac_shelf_v(I,j) * max(a_shelf(K), a_cpl(K)) + &
-          !                                (1. - forces%frac_shelf_v(I,j)) * a_cpl(K))
-
-          CS%a_v_gl90(I,j,K) = min(a_cpl_max, a_cpl_gl90(K))
-        enddo
+    do K=1,nz+1
+      if (do_any_shelf) then
+        ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
+        ! CS%a_v(i,J,K) = min(a_cpl_max, forces%frac_shelf_v(i,J) * max(a_shelf(K), a_cpl(K)) + &
+        !                                (1. - forces%frac_shelf_v(i,J)) * a_cpl(K))
+        if (CS%use_GL90_in_SSW) then
+          CS%a_v(i,J,K) = min(a_cpl_max, (forces%frac_shelf_v(i,J) * a_shelf(K) + &
+                                         (1. - forces%frac_shelf_v(i,J)) * a_cpl(K)) + a_cpl_gl90(K))
+          CS%a_v_gl90(i,J,K) = min(a_cpl_max, a_cpl_gl90(K))
+       else
+          CS%a_v(i,J,K) = min(a_cpl_max, (forces%frac_shelf_v(i,J) * a_shelf(K) + &
+                                           (1. - forces%frac_shelf_v(i,J)) * a_cpl(K)))
+        endif
       else
-        do K=1,nz+1
-          CS%a_v(I,j,K) = min(a_cpl_max, (forces%frac_shelf_v(I,j) * a_shelf(K) + &
-                                           (1. - forces%frac_shelf_v(I,j)) * a_cpl(K)))
-          ! This is Alistair's suggestion, but it destabilizes the model. I do not know why. RWH
-          ! CS%a_v(I,j,K) = min(a_cpl_max, forces%frac_shelf_v(I,j) * max(a_shelf(K), a_cpl(K)) + &
-          !                                (1. - forces%frac_shelf_v(I,j)) * a_cpl(K))
-        enddo
+        if (CS%use_GL90_in_SSW) then
+          a_cpl(K) = a_cpl(K) + a_cpl_gl90(K)
+          CS%a_v_gl90(i,J,K) = min(a_cpl_max, a_cpl_gl90(K))
+        endif
+        CS%a_v(i,J,K) = min(a_cpl_max, a_cpl(K))
       endif
+    enddo
 
+    if (do_any_shelf) then
       do k=1,nz
         ! Should we instead take the inverse of the average of the inverses?
-        CS%h_v(I,j,k) = forces%frac_shelf_v(I,j) * hvel_shelf(k) &
-            + (1. - forces%frac_shelf_v(I,j)) * hvel(k) + h_neglect
+        CS%h_v(i,J,k) = forces%frac_shelf_v(i,J) * hvel_shelf(k) &
+            + (1. - forces%frac_shelf_v(i,J)) * hvel(k) + h_neglect
       enddo
     else
-      if (CS%use_GL90_in_SSW) then
-        do K=1,nz+1
-          a_cpl(K) = a_cpl(K) + a_cpl_gl90(K)
-        enddo
-
-        do K=1,nz+1
-          CS%a_v_gl90(i,J,K) = min(a_cpl_max, a_cpl_gl90(K))
-        enddo
-      endif
-
-      do K=1,nz+1
-        CS%a_v(i,J,K) = min(a_cpl_max, a_cpl(K))
-      enddo
-
       do k=1,nz
         CS%h_v(i,J,k) = hvel(k) + h_neglect
       enddo
     endif
 
     ! Diagnose total Kv at v-points
-    if (CS%id_Kv_v > 0) then
+    if (allocated(Kv_v)) then
       do k=1,nz
         Kv_v(i,J,k) = 0.5 * (CS%a_v(i,J,K) + CS%a_v(i,J,K+1)) * CS%h_v(i,J,k)
       enddo
     endif
 
     ! Diagnose GL90 Kv at v-points
-    if (CS%id_Kv_gl90_v > 0) then
+    if (allocated(Kv_gl90_v)) then
       do k=1,nz
         Kv_gl90_v(i,J,k) = 0.5 * (CS%a_v_gl90(i,J,K) + CS%a_v_gl90(i,J,K+1)) * CS%h_v(i,J,k)
       enddo
     endif
   endif ; enddo ; enddo
 
-  if (CS%debug) then
-    call uvchksum("vertvisc_coef h_[uv]", CS%h_u, CS%h_v, G%HI, haloshift=0, &
-                  unscale=GV%H_to_m, scalar_pair=.true.)
-    call uvchksum("vertvisc_coef a_[uv]", CS%a_u, CS%a_v, G%HI, haloshift=0, &
-                  unscale=GV%H_to_m*US%s_to_T, scalar_pair=.true.)
-    if (allocated(hML_u) .and. allocated(hML_v)) &
-      call uvchksum("vertvisc_coef hML_[uv]", hML_u, hML_v, G%HI, &
-                    haloshift=0, unscale=US%Z_to_m, scalar_pair=.true.)
-  endif
-
-! Offer diagnostic fields for averaging.
-  if (query_averaging_enabled(CS%diag)) then
-    if (associated(visc%Kv_slow) .and. (CS%id_Kv_slow > 0)) &
-        call post_data(CS%id_Kv_slow, visc%Kv_slow, CS%diag)
-    if (CS%id_Kv_u > 0) call post_data(CS%id_Kv_u, Kv_u, CS%diag)
-    if (CS%id_Kv_v > 0) call post_data(CS%id_Kv_v, Kv_v, CS%diag)
-    if (CS%id_Kv_gl90_u > 0) call post_data(CS%id_Kv_gl90_u, Kv_gl90_u, CS%diag)
-    if (CS%id_Kv_gl90_v > 0) call post_data(CS%id_Kv_gl90_v, Kv_gl90_v, CS%diag)
-    if (CS%id_au_vv > 0) call post_data(CS%id_au_vv, CS%a_u, CS%diag)
-    if (CS%id_av_vv > 0) call post_data(CS%id_av_vv, CS%a_v, CS%diag)
-    if (CS%id_au_gl90_vv > 0) call post_data(CS%id_au_gl90_vv, CS%a_u_gl90, CS%diag)
-    if (CS%id_av_gl90_vv > 0) call post_data(CS%id_av_gl90_vv, CS%a_v_gl90, CS%diag)
-    if (CS%id_h_u > 0) call post_data(CS%id_h_u, CS%h_u, CS%diag)
-    if (CS%id_h_v > 0) call post_data(CS%id_h_v, CS%h_v, CS%diag)
-    if (CS%id_hML_u > 0) call post_data(CS%id_hML_u, hML_u, CS%diag)
-    if (CS%id_hML_v > 0) call post_data(CS%id_hML_v, hML_v, CS%diag)
-  endif
-
-  if (allocated(hML_u)) deallocate(hML_u)
-  if (allocated(hML_v)) deallocate(hML_v)
-
-end subroutine vertvisc_coef
+end subroutine vertvisc_coef_v
 
 
 !> Calculate the 'coupling coefficient' (a_cpl) at the interfaces.
@@ -2080,19 +2470,25 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
 
   ! Local variables
 
-  real :: &
-    u_star, &   ! ustar at a velocity point [Z T-1 ~> m s-1]
-    tau_mag, &  ! The magnitude of the wind stress at a velocity point including gustiness [H Z T-2 ~> m2 s-2 or Pa]
-    absf, &     ! The average of the neighboring absolute values of f [T-1 ~> s-1].
-    rho_av1, &  ! The harmonic mean surface layer density at velocity points [R ~> kg m-3]
-    z_t, &      ! The distance from the top, sometimes normalized
-                ! by Hmix, [Z ~> m] or [nondim].
-    kv_TBL, &   ! The viscosity in a top boundary layer under ice [H Z T-1 ~> m2 s-1 or Pa s]
-    tbl_thick, &! The thickness of the top boundary layer [Z ~> m]
-    Kv_add, &   ! A viscosity to add [H Z T-1 ~> m2 s-1 or Pa s]
-    Kv_tot      ! The total viscosity at an interface [H Z T-1 ~> m2 s-1 or Pa s]
-  integer :: &
-    nk_in_ml      ! The index of the deepest interface in the mixed layer.
+  real :: u_star
+    ! ustar at a velocity point [Z T-1 ~> m s-1]
+  real :: tau_mag
+    ! The magnitude of the wind stress at a velocity point including gustiness [H Z T-2 ~> m2 s-2 or Pa]
+  real :: absf
+    ! The average of the neighboring absolute values of f [T-1 ~> s-1].
+  real :: z_t
+    ! The distance from the top, sometimes normalized by Hmix [Z ~> m] or [nondim].
+  real :: kv_TBL
+    ! The viscosity in a top boundary layer under ice [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: tbl_thick
+    ! The thickness of the top boundary layer [Z ~> m]
+  real :: Kv_add
+    ! A viscosity to add [H Z T-1 ~> m2 s-1 or Pa s]
+  real :: Kv_tot
+    ! The total viscosity at an interface [H Z T-1 ~> m2 s-1 or Pa s]
+  integer :: nk_in_ml
+    ! The index of the deepest interface in the mixed layer.
+  real :: rho_av1 ! The harmonic mean surface layer density at velocity points [R ~> kg m-3]
   real :: h_shear ! The distance over which shears occur [Z ~> m].
   real :: dhc     ! The distance between the center of adjacent layers [Z ~> m].
   real :: visc_ml ! The mixed layer viscosity [H Z T-1 ~> m2 s-1 or Pa s].
@@ -2156,7 +2552,7 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
       ! based surface boundary layer parameterization.  It does not have a plausible
       ! physical basis, and probably should not be used.
       z_t = z_t + h_harm(k-1) * I_Hmix
-      Kv_tot = CS%Kv + CS%Kvml_invZ2 / ((z_t * z_t) *  &
+      Kv_tot = CS%Kv + CS%Kvml_invZ2 / ((z_t * z_t) * &
                (1. + 0.09 * z_t * z_t * z_t * z_t * z_t * z_t))
     endif
 
@@ -2168,39 +2564,25 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
       ! layer thicknesses or the surface wind stresses are added later.
       if (work_on_u) then
         Kv_add = 0.5 * (visc%Kv_shear(i,j,k) + visc%Kv_shear(i+1,j,k))
-
         if (do_OBCs) then
           if (OBC%u_E_OBCs_on_PE) then
-            if (OBC%segnum_u(I,j) > 0) then
-              Kv_add = visc%Kv_shear(i,j,k)
-            endif
+            if (OBC%segnum_u(I,j) > 0) Kv_add = visc%Kv_shear(i,j,k)
           endif
-
           if (OBC%u_W_OBCs_on_PE) then
-            if (OBC%segnum_u(I,j) < 0) then
-              Kv_add = visc%Kv_shear(i+1,j,k)
-            endif
+            if (OBC%segnum_u(I,j) < 0) Kv_add = visc%Kv_shear(i+1,j,k)
           endif
         endif
-
         Kv_tot = Kv_tot + Kv_add
       else
         Kv_add = 0.5 * (visc%Kv_shear(i,j,k) + visc%Kv_shear(i,j+1,k))
-
         if (do_OBCs) then
           if (OBC%v_N_OBCs_on_PE) then
-            if (OBC%segnum_v(i,J) > 0) then
-              Kv_add = visc%Kv_shear(i,j,k)
-            endif
+            if (OBC%segnum_v(i,J) > 0) Kv_add = visc%Kv_shear(i,j,k)
           endif
-
           if (OBC%v_S_OBCs_on_PE) then
-            if (OBC%segnum_v(i,J) < 0) then
-              Kv_add = visc%Kv_shear(i,j+1,k)
-            endif
+            if (OBC%segnum_v(i,J) < 0) Kv_add = visc%Kv_shear(i,j+1,k)
           endif
         endif
-
         Kv_tot = Kv_tot + Kv_add
       endif
     endif
@@ -2260,7 +2642,7 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
     endif
   enddo
 
-  ! Assign the bottom coupling coefficients
+  ! Assign the bottom coupling coefficients.
   if (CS%bottomdraglaw) then
     dhc = hvel(nz) * 0.5
     a_cpl(nz+1) = kv_bbl / ((min(dhc, bbl_thick) + h_neglect) + I_amax * kv_bbl)
@@ -2283,7 +2665,6 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
       kv_TBL = visc%Kv_tbl_shelf_v(i,J)
       tbl_thick = visc%tbl_thick_shelf_v(i,J) + h_neglect
     endif
-
     z_t = 0.0
 
     ! If a_cpl(1) were not already 0, it would be added here.
@@ -2298,6 +2679,7 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
       topfn = 1. / (1. + 0.09 * z_t**6)
 
       dhc = 0.5 * (hvel(k) + hvel(k-1))
+
       if (dhc > tbl_thick) then
         h_shear = ((1. - topfn) * dhc + topfn * tbl_thick) + h_neglect
       else
@@ -2366,15 +2748,11 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
 
         if (do_OBCs) then
           if (OBC%u_E_OBCs_on_PE) then
-            if (OBC%segnum_u(I,j) > 0) then
-              u_star = Ustar_2d(i,j)
-            endif
+            if (OBC%segnum_u(I,j) > 0) u_star = Ustar_2d(i,j)
           endif
 
           if (OBC%u_W_OBCs_on_PE) then
-            if (OBC%segnum_u(I,j) < 0) then
-              u_star = Ustar_2d(i+1,j)
-            endif
+            if (OBC%segnum_u(I,j) < 0) u_star = Ustar_2d(i+1,j)
           endif
         endif
       else
@@ -2383,53 +2761,48 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
 
         if (do_OBCs) then
           if (OBC%v_N_OBCs_on_PE) then
-              if (OBC%segnum_v(i,J) > 0) then
-                u_star = Ustar_2d(i,j)
-              endif
+            if (OBC%segnum_v(i,J) > 0) u_star = Ustar_2d(i,j)
           endif
 
           if (OBC%v_S_OBCs_on_PE) then
-            if (OBC%segnum_v(i,J) < 0) then
-              u_star = Ustar_2d(i,j+1)
-            endif
+            if (OBC%segnum_v(i,J) < 0) u_star = Ustar_2d(i,j+1)
           endif
         endif
       endif
 
       tau_mag = GV%Z_to_H * u_star**2
     endif
+    nk_in_ml = 0
 
     ! Determine the thickness of the surface ocean boundary layer and its extent in index space.
-    nk_in_ml = 0
+    max_nk = 0
+
     if (CS%dynamic_viscous_ML) then
       ! The fractional number of layers that are within the viscous boundary layer were
       ! previously stored in visc%nkml_visc_[uv].
       h_ml = h_neglect
-      max_nk = 0
-
       if (work_on_u) then
         nk_in_ml = ceiling(visc%nkml_visc_u(I,j))
-        max_nk = max(max_nk, nk_in_ml)
+      else
+        nk_in_ml = ceiling(visc%nkml_visc_v(i,J))
+      endif
+      max_nk = max(max_nk, nk_in_ml)
 
-        do k=1,max_nk
+      do k=1,max_nk
+        if (work_on_u) then
           if (k <= visc%nkml_visc_u(I,j)) then ! This layer is all in the ML.
             h_ml = h_ml + hvel(k)
           elseif (k < visc%nkml_visc_u(I,j) + 1.) then ! Part of this layer is in the ML.
             h_ml = h_ml + ((visc%nkml_visc_u(I,j) + 1.) - k) * hvel(k)
           endif
-        enddo
-      else
-        nk_in_ml = ceiling(visc%nkml_visc_v(i,J))
-        max_nk = max(max_nk, nk_in_ml)
-
-        do k=1,max_nk
+        else
           if (k <= visc%nkml_visc_v(i,J)) then ! This layer is all in the ML.
             h_ml = h_ml + hvel(k)
           elseif (k < visc%nkml_visc_v(i,J) + 1.) then ! Part of this layer is in the ML.
             h_ml = h_ml + ((visc%nkml_visc_v(i,J) + 1.) - k) * hvel(k)
           endif
-        enddo
-      endif
+        endif
+      enddo
     elseif (GV%nkml>0) then
       ! This is a simple application of a refined-bulk mixed layer with GV%nkml sublayers.
       max_nk = GV%nkml
@@ -2466,15 +2839,15 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
     ! Avoid working on columns where the viscous coupling could not be increased.
     if (u_star <= 0.) nk_in_ml = 0
 
+    z_t = 0.
+
     ! Set the viscous coupling at the interfaces as the larger of what was previously
     ! set and the contributions from the surface boundary layer.
-    z_t = 0.
     if (CS%apply_LOTW_floor .and. &
         (CS%dynamic_viscous_ML .or. GV%nkml > 0 .or. CS%fixed_LOTW_ML)) then
       do K=2,max_nk
         if (k <= nk_in_ml) then
           z_t = z_t + hvel(k-1)
-
           !   The viscosity in visc_ml is set to go to 0 at the mixed layer top and bottom
           ! (in a log-layer) and be further limited by rotation to give the natural Ekman length.
           temp1 = (z_t * h_ml - z_t * z_t)
@@ -2485,8 +2858,8 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
             ustar2_denom = (CS%vonKar * tau_mag) &
                 / (absf * temp1 + (h_ml + h_neglect) * u_star)
           endif
-
           visc_ml = temp1 * ustar2_denom
+
           ! Set the viscous coupling based on the model's vertical resolution.  The omission of
           ! the I_amax factor here is consistent with answer dates above 20190101.
           a_ml = visc_ml / (0.25 * (hvel(k) + hvel(k-1) + h_neglect))
@@ -2498,15 +2871,17 @@ subroutine find_coupling_coef(a_cpl, hvel, i, j, h_harm, bbl_thick, kv_bbl, z_i,
 
           ! Choose the largest estimate of a_cpl.
           a_cpl(K) = max(a_cpl(K), a_ml, a_floor)
-          ! An option could be added to change this to: a_cpl(i,K) = max(a_cpl(i,K) + a_ml, a_floor)
+
+          ! An option could be added to change this to:
+          ! a_cpl(K) = max(a_cpl(K) + a_ml, a_floor)
         endif
       enddo
     elseif (CS%apply_LOTW_floor) then
       do K=2,max_nk
         if (k <= nk_in_ml) then
           z_t = z_t + hvel(k-1)
-
           temp1 = (z_t * h_ml - z_t * z_t)
+
           if (GV%Boussinesq) then
             ustar2_denom = (CS%vonKar * GV%Z_to_H * u_star**2) &
                 / (absf * temp1 + (h_ml + h_neglect) * u_star)
@@ -2567,7 +2942,7 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
   type(mech_forcing),      intent(in)    :: forces !< A structure with the driving mechanical forces
   type(vertvisc_type),     intent(in)    :: visc   !< Viscosities and bottom drag
   real,                    intent(in)    :: dt     !< Time increment [T ~> s]
-  type(vertvisc_CS),       pointer       :: CS     !< Vertical viscosity control structure
+  type(vertvisc_CS),       intent(inout) :: CS     !< Vertical viscosity control structure
 
   ! Local variables
   real :: CFL              ! The local CFL number [nondim]
@@ -2577,12 +2952,14 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
   real :: v_old(SZI_(G),SZJB_(G),SZK_(GV)) ! The previous v-velocity [L T-1 ~> m s-1]
   logical :: trunc_any, dowrite(SZIB_(G),SZJB_(G))
   logical :: do_any_write
+  integer :: ntrunc        ! Thread-safe truncation count for one velocity component.
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
   Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB
 
   H_report = 3.0 * GV%Angstrom_H
 
+  ntrunc = 0
   if (len_trim(CS%u_trunc_file) > 0) then
     do_any_write = .false.
     trunc_any = .false.
@@ -2616,14 +2993,18 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
         if ((u(I,j,k) * (dt * G%dy_Cu(I,j))) * G%IareaT(i+1,j) < -CS%CFL_trunc) then
           u(I,j,k) = (-0.9*CS%CFL_trunc) * (G%areaT(i+1,j) / (dt * G%dy_Cu(I,j)))
           if (((I >= G%isc) .and. (I <= G%iec) .and. (j >= G%jsc) .and. (j <= G%jec)) .and. &
-              (CS%h_u(I,j,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+              (CS%h_u(I,j,k) > H_report)) &
+            ntrunc = ntrunc + 1
         elseif ((u(I,j,k) * (dt * G%dy_Cu(I,j))) * G%IareaT(i,j) > CS%CFL_trunc) then
           u(I,j,k) = (0.9*CS%CFL_trunc) * (G%areaT(i,j) / (dt * G%dy_Cu(I,j)))
           if (((I >= G%isc) .and. (I <= G%iec) .and. (j >= G%jsc) .and. (j <= G%jec)) .and. &
-              (CS%h_u(I,j,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+              (CS%h_u(I,j,k) > H_report)) &
+            ntrunc = ntrunc + 1
         endif
       enddo ; enddo ; enddo
     endif
+
+    CS%ntrunc = CS%ntrunc + ntrunc
 
     if (do_any_write) then
       do j=js,je ; do I=Isq,Ieq ; if (dowrite(I,j)) then
@@ -2634,19 +3015,25 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
     endif
   else  ! Do not report accelerations leading to large velocities.
     do k=1,nz ; do j=js,je ; do I=Isq,Ieq
-      if (abs(u(I,j,k)) < CS%vel_underflow) then ; u(I,j,k) = 0.0
+      if (abs(u(I,j,k)) < CS%vel_underflow) then
+        u(I,j,k) = 0.0
       elseif ((u(I,j,k) * (dt * G%dy_Cu(I,j))) * G%IareaT(i+1,j) < -CS%CFL_trunc) then
         u(I,j,k) = (-0.9*CS%CFL_trunc) * (G%areaT(i+1,j) / (dt * G%dy_Cu(I,j)))
         if (((I >= G%isc) .and. (I <= G%iec) .and. (j >= G%jsc) .and. (j <= G%jec)) .and. &
-            (CS%h_u(I,j,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+            (CS%h_u(I,j,k) > H_report)) &
+          ntrunc = ntrunc + 1
       elseif ((u(I,j,k) * (dt * G%dy_Cu(I,j))) * G%IareaT(i,j) > CS%CFL_trunc) then
         u(I,j,k) = (0.9*CS%CFL_trunc) * (G%areaT(i,j) / (dt * G%dy_Cu(I,j)))
         if (((I >= G%isc) .and. (I <= G%iec) .and. (j >= G%jsc) .and. (j <= G%jec)) .and. &
-            (CS%h_u(I,j,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+            (CS%h_u(I,j,k) > H_report)) &
+          ntrunc = ntrunc + 1
       endif
     enddo ; enddo ; enddo
+
+    CS%ntrunc = CS%ntrunc + ntrunc
   endif
 
+  ntrunc = 0
   if (len_trim(CS%v_trunc_file) > 0) then
     do_any_write =.false.
     trunc_any = .false.
@@ -2681,14 +3068,17 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
         if ((v(i,J,k) * (dt * G%dx_Cv(i,J))) * G%IareaT(i,j+1) < -CS%CFL_trunc) then
           v(i,J,k) = (-0.9*CS%CFL_trunc) * (G%areaT(i,j+1) / (dt * G%dx_Cv(i,J)))
           if (((i >= G%isc) .and. (i <= G%iec) .and. (J >= G%jsc) .and. (J <= G%jec)) .and. &
-              (CS%h_v(i,J,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+              (CS%h_v(i,J,k) > H_report)) &
+            ntrunc = ntrunc + 1
         elseif ((v(i,J,k) * (dt * G%dx_Cv(i,J))) * G%IareaT(i,j) > CS%CFL_trunc) then
           v(i,J,k) = (0.9*CS%CFL_trunc) * (G%areaT(i,j) / (dt * G%dx_Cv(i,J)))
           if (((i >= G%isc) .and. (i <= G%iec) .and. (J >= G%jsc) .and. (J <= G%jec)) .and. &
-              (CS%h_v(i,J,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+              (CS%h_v(i,J,k) > H_report)) &
+            ntrunc = ntrunc + 1
         endif
       enddo ; enddo ; enddo
     endif
+    CS%ntrunc = CS%ntrunc + ntrunc
 
     if (do_any_write) then
       do J=Jsq,Jeq ; do i=is,ie ; if (dowrite(i,J)) then
@@ -2699,17 +3089,22 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
     endif
   else  ! Do not report accelerations leading to large velocities.
     do k=1,nz ; do J=Jsq,Jeq ; do i=is,ie
-      if (abs(v(i,J,k)) < CS%vel_underflow) then ; v(i,J,k) = 0.0
+      if (abs(v(i,J,k)) < CS%vel_underflow) then
+        v(i,J,k) = 0.0
       elseif ((v(i,J,k) * (dt * G%dx_Cv(i,J))) * G%IareaT(i,j+1) < -CS%CFL_trunc) then
         v(i,J,k) = (-0.9*CS%CFL_trunc) * (G%areaT(i,j+1) / (dt * G%dx_Cv(i,J)))
         if (((i >= G%isc) .and. (i <= G%iec) .and. (J >= G%jsc) .and. (J <= G%jec)) .and. &
-            (CS%h_v(i,J,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+            (CS%h_v(i,J,k) > H_report)) &
+          ntrunc = ntrunc + 1
       elseif ((v(i,J,k) * (dt * G%dx_Cv(i,J))) * G%IareaT(i,j) > CS%CFL_trunc) then
         v(i,J,k) = (0.9*CS%CFL_trunc) * (G%areaT(i,j) / (dt * G%dx_Cv(i,J)))
         if (((i >= G%isc) .and. (i <= G%iec) .and. (J >= G%jsc) .and. (J <= G%jec)) .and. &
-            (CS%h_v(i,J,k) > H_report)) CS%ntrunc = CS%ntrunc + 1
+            (CS%h_v(i,J,k) > H_report)) &
+          ntrunc = ntrunc + 1
       endif
     enddo ; enddo ; enddo
+
+    CS%ntrunc = CS%ntrunc + ntrunc
   endif
 
 end subroutine vertvisc_limit_vel
@@ -3213,7 +3608,7 @@ end subroutine vertvisc_init
 !! value of Time as the beginning of the ramp period.
 subroutine updateCFLtruncationValue(Time, CS, US, activate)
   type(time_type), target, intent(in)    :: Time     !< Current model time
-  type(vertvisc_CS),       pointer       :: CS       !< Vertical viscosity control structure
+  type(vertvisc_CS),       intent(inout) :: CS       !< Vertical viscosity control structure
   type(unit_scale_type),   intent(in)    :: US       !< A dimensional unit scaling type
   logical, optional,       intent(in)    :: activate !< Specify whether to record the value of
                                                      !! Time as the beginning of the ramp period
