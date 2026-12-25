@@ -1215,8 +1215,8 @@ subroutine KPP_compute_BLD(CS, G, GV, US, h, Temp, Salt, u, v, tv, uStar, buoyFl
       endif
 
       ! things independent of position within the column
-      Coriolis = 0.25*US%s_to_T*( (G%CoriolisBu(i,j)   + G%CoriolisBu(i-1,j-1)) + &
-                                  (G%CoriolisBu(i-1,j) + G%CoriolisBu(i,j-1)) )
+      Coriolis = 0.25*US%s_to_T*( (G%CoriolisBu(I,J)   + G%CoriolisBu(I-1,J-1)) + &
+                                  (G%CoriolisBu(I-1,J) + G%CoriolisBu(I,J-1)) )
       surfFricVel = US%Z_to_m*US%s_to_T * uStar(i,j)
       ! Estimate non-solar surface buoyancy flux
       ! Ideally, this should be provided to this subroutine. However, right now only the

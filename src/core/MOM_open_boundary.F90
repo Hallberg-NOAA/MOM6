@@ -4818,28 +4818,28 @@ subroutine update_OBC_dynamics_data(G, GV, US, OBC, h, Time)
       segment%Htot(:,:) = 0.0
       segment%normal_trans_bt(:,:) = 0.0
       if (segment%is_E_or_W) then
-        do k=1,nz ; do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%Htot(i,j) = segment%Htot(i,j) + h(i+i_offset_in,j+j_offset_in,k)
-          segment%normal_vel(i,j,k) = segment%field(F_VN)%buffer_dst(i,j,k) + segment%tidal_vn(i,j)
-          segment%normal_trans(i,j,k) = &
-              segment%normal_vel(i,j,k) * h(i+i_offset_in,j+j_offset_in,k) * G%dyCu(i,j)
-          segment%normal_trans_bt(i,j) = segment%normal_trans_bt(i,j) + segment%normal_trans(i,j,k)
+        do k=1,nz ; do j=js_seg,je_seg ; do I=Is_seg,Ie_seg
+          segment%Htot(I,j) = segment%Htot(I,j) + h(i+i_offset_in,j+j_offset_in,k)
+          segment%normal_vel(I,j,k) = segment%field(F_VN)%buffer_dst(I,j,k) + segment%tidal_vn(I,j)
+          segment%normal_trans(I,j,k) = &
+              segment%normal_vel(I,j,k) * h(i+i_offset_in,j+j_offset_in,k) * G%dyCu(I,j)
+          segment%normal_trans_bt(I,j) = segment%normal_trans_bt(I,j) + segment%normal_trans(I,j,k)
         enddo ; enddo ; enddo
-        do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%normal_vel_bt(i,j) = segment%normal_trans_bt(i,j) &
-              / (max(segment%Htot(i,j), 1.e-12 * GV%m_to_H) * G%dyCu(i,j))
+        do j=js_seg,je_seg ; do I=Is_seg,Ie_seg
+          segment%normal_vel_bt(I,j) = segment%normal_trans_bt(I,j) &
+              / (max(segment%Htot(I,j), 1.e-12 * GV%m_to_H) * G%dyCu(I,j))
         enddo ; enddo
       else
-        do k=1,nz ; do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%Htot(i,j) = segment%Htot(i,j) + h(i+i_offset_in,j+j_offset_in,k)
-          segment%normal_vel(i,j,k) = segment%field(F_VN)%buffer_dst(i,j,k) + segment%tidal_vn(i,j)
-          segment%normal_trans(i,j,k) = &
-              segment%normal_vel(i,j,k) * h(i+i_offset_in,j+j_offset_in,k) * G%dxCv(i,j)
-          segment%normal_trans_bt(i,j) = segment%normal_trans_bt(i,j) + segment%normal_trans(i,j,k)
+        do k=1,nz ; do J=Js_seg,Je_seg ; do i=is_seg,ie_seg
+          segment%Htot(i,J) = segment%Htot(i,J) + h(i+i_offset_in,j+j_offset_in,k)
+          segment%normal_vel(i,J,k) = segment%field(F_VN)%buffer_dst(i,J,k) + segment%tidal_vn(i,J)
+          segment%normal_trans(i,J,k) = &
+              segment%normal_vel(i,J,k) * h(i+i_offset_in,j+j_offset_in,k) * G%dxCv(i,J)
+          segment%normal_trans_bt(i,J) = segment%normal_trans_bt(i,J) + segment%normal_trans(i,J,k)
         enddo ; enddo ; enddo
-        do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%normal_vel_bt(i,j) = segment%normal_trans_bt(i,j) &
-              / (max(segment%Htot(i,j), 1.e-12 * GV%m_to_H) * G%dxCv(i,j))
+        do J=Js_seg,Je_seg ; do i=is_seg,ie_seg
+          segment%normal_vel_bt(i,J) = segment%normal_trans_bt(i,J) &
+              / (max(segment%Htot(i,J), 1.e-12 * GV%m_to_H) * G%dxCv(i,J))
         enddo ; enddo
       endif
 

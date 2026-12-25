@@ -3643,8 +3643,8 @@ subroutine hor_visc_init(Time, G, GV, US, param_file, diag, CS, ADp)
         CS%biharm6_const_xx(i,j) = Leith_bi_const * max(G%dxT(i,j),G%dyT(i,j))**6
         CS%m_const_leithy(i,j) = 0.5 * sqrt(CS%c_K) * max(G%dxT(i,j),G%dyT(i,j))
         CS%m_leithy_max(i,j) = (4. / max(G%dxT(i,j),G%dyT(i,j))**2) * &
-                               G%mask2dBu(i,j  ) * G%mask2dBu(i-1,j  ) * &
-                               G%mask2dBu(i,j-1) * G%mask2dBu(i-1,j-1)
+                               G%mask2dBu(I,J  ) * G%mask2dBu(I-1,J  ) * &
+                               G%mask2dBu(I,J-1) * G%mask2dBu(I-1,J-1)
       endif
       CS%Ah_bg_xx(i,j) = MAX(Ah, Ah_vel_scale * grid_sp_h2 * sqrt(grid_sp_h2))
       if (CS%Re_Ah > 0.0) CS%Re_Ah_const_xx(i,j) = grid_sp_h3 / CS%Re_Ah
