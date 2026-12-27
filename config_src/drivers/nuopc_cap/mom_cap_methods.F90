@@ -20,7 +20,7 @@ use ESMF,                      only: ESMF_RC_VAL_OUTOFRANGE, ESMF_INDEX_DELOCAL,
 use ESMF,                      only: ESMF_TYPEKIND_R8, ESMF_FIELDSTATUS_COMPLETE
 use ESMF,                      only: ESMF_FieldStatus_Flag, ESMF_LOGMSG_ERROR, ESMF_FAILURE, ESMF_MAXSTR
 use ESMF,                      only: operator(/=), operator(==)
-use MOM_ocean_model_nuopc,     only: ocean_public_type, ocean_state_type
+use MOM_ocean_model_nuopc,     only: ocean_public_type, ocean_state_type, query_ocean_state
 use MOM_surface_forcing_nuopc, only: ice_ocean_boundary_type
 use MOM_grid,                  only: ocean_grid_type
 use MOM_domains,               only: pass_var
@@ -596,6 +596,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   integer                         :: day, secs
   type(ESMF_TimeInterval)         :: timeStep
   integer                         :: dt_int
+  logical                         :: slope_masking_bug
   real                            :: inv_dt_int  !< The inverse of coupling time interval in s-1.
   type(ESMF_StateItem_Flag)       :: itemFlag
   real(ESMF_KIND_R8), allocatable :: omask(:,:)
@@ -738,6 +739,8 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   ! Sea-surface zonal and meridional slopes
   !----------------
 
+  call query_ocean_state(ocean_state, sfc_slope_masking_bug=slope_masking_bug)
+
   allocate(ssh(ocean_grid%isd:ocean_grid%ied,ocean_grid%jsd:ocean_grid%jed), & ! local indices with halos
            dhdx(isc:iec, jsc:jec),                                           & !global indices without halos
            dhdy(isc:iec, jsc:jec),                                           & !global indices without halos
@@ -766,10 +769,9 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
     do iglob = isc,iec
       i  = iglob + ocean_grid%isc - isc
       ! This is a PLM slope which might be less prone to the A-grid null mode
-      slp_L = (ssh(I,j) - ssh(I-1,j)) * ocean_grid%mask2dCu(i-1,j)
-      if (ocean_grid%mask2dCu(i-1,j)==0.) slp_L = 0.
-      slp_R = (ssh(I+1,j) - ssh(I,j)) * ocean_grid%mask2dCu(i,j)
-      if (ocean_grid%mask2dCu(i+1,j)==0.) slp_R = 0.
+      slp_L = (ssh(i,j) - ssh(i-1,j)) * ocean_grid%mask2dCu(I-1,j)
+      slp_R = (ssh(i+1,j) - ssh(i,j)) * ocean_grid%mask2dCu(I,j)
+      if (slope_masking_bug .and. (ocean_grid%mask2dCu(I+1,j)==0.)) slp_R = 0.
       slp_C = 0.5 * (slp_L + slp_R)
       if ( (slp_L * slp_R) > 0.0 ) then
         ! This limits the slope so that the edge values are bounded by the
@@ -796,10 +798,13 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
     do iglob = isc,iec
       i = iglob + ocean_grid%isc - isc
       ! This is a PLM slope which might be less prone to the A-ocean_grid null mode
-      slp_L = ssh(i,J) - ssh(i,J-1) * ocean_grid%mask2dCv(i,j-1)
-      if (ocean_grid%mask2dCv(i,j-1)==0.) slp_L = 0.
-      slp_R = ssh(i,J+1) - ssh(i,J) * ocean_grid%mask2dCv(i,j)
-      if (ocean_grid%mask2dCv(i,j+1)==0.) slp_R = 0.
+      slp_L = (ssh(i,j) - ssh(i,j-1)) * ocean_grid%mask2dCv(i,J-1)
+      if (slope_masking_bug) then
+        slp_R = ssh(i,J+1) - ssh(i,J) * ocean_grid%mask2dCv(i,J)
+        if (ocean_grid%mask2dCv(i,J+1)==0.) slp_R = 0.
+      else
+        slp_R = (ssh(i,j+1) - ssh(i,j)) * ocean_grid%mask2dCv(i,J)
+      endif
       slp_C = 0.5 * (slp_L + slp_R)
       if ((slp_L * slp_R) > 0.0) then
         ! This limits the slope so that the edge values are bounded by the

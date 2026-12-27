@@ -183,6 +183,11 @@ type, public :: ocean_state_type ; private
                               !! steps can span multiple coupled time steps.
   logical :: diabatic_first   !< If true, apply diabatic and thermodynamic
                               !! processes before time stepping the dynamics.
+  logical :: sfc_slope_masking_bug !< If true, the surface slopes returned to caller of mom_export()
+                              !! in the So_dhdx and So_dhdy elements of the exportState have bugs
+                              !! that can partly mask out or exaggerate some of the contributions
+                              !! to the slopes within two points to south or west of land and break
+                              !! rotational symmetry.
   logical :: do_sppt          !< If true, stochastically perturb the diabatic
                               !! tendencies and write restarts
   logical :: pert_epbl        !< If true, then randomly perturb the KE dissipation and
@@ -191,7 +196,6 @@ type, public :: ocean_state_type ; private
                               !! velocity and write restarts
   real :: eps_omesh           !< Max allowable difference between ESMF mesh and MOM6
                               !! domain coordinates
-
   type(directories) :: dirs   !< A structure containing several relevant directory paths.
   type(mech_forcing) :: forces !< A structure with the driving mechanical surface forces
   type(forcing)   :: fluxes   !< A structure containing pointers to
@@ -263,9 +267,10 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
                       !! min(HFrz, OBLD), where OBLD is the boundary layer depth.
                       !! If HFrz <= 0 (default), melt potential will not be computed.
   logical :: use_melt_pot !< If true, allocate melt_potential array
+  logical :: enable_bugs  ! If true, the defaults for recently added bug-fix flags are set to
+                          ! recreate the bugs, or if false bugs are only used if actively selected.
 
-
-! This include declares and sets the variable "version".
+  ! This include declares and sets the variable "version".
 #include "version_variable.h"
   character(len=40)  :: mdl = "ocean_model_init"  ! This module's name.
   character(len=48)  :: stagger
@@ -381,6 +386,14 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
   call get_param(param_file, mdl, "ICEBERGS_APPLY_RIGID_BOUNDARY",  OS%icebergs_alter_ocean, &
                  "If true, allows icebergs to change boundary condition felt by ocean", default=.false.)
 
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
+  call get_param(param_file, mdl, "SURFACE_SLOPE_MASKING_BUG", OS%sfc_slope_masking_bug, &
+                 "If true, the surface slopes returned to the caller of mom_export() in the "//&
+                 "So_dhdx and So_dhdy elements of the exportState have bugs that partly mask "//&
+                 "out or exaggerate some of the contributions to the slopes within two points "//&
+                 "to south or west of land and break rotational symmetry.", &
+                 default=enable_bugs)
   OS%press_to_z = 1.0/(Rho0*G_Earth)
 
   call get_param(param_file, mdl, "HFREEZE", HFrz, &
@@ -1090,7 +1103,8 @@ end subroutine ocean_model_flux_init
 
 !> This interface allows certain properties that are stored in the ocean_state_type to be
 !! obtained.
-subroutine query_ocean_state(OS, use_waves, NumWaveBands, Wavenumbers, unscale, wave_method, use_MARBL)
+subroutine query_ocean_state(OS, use_waves, NumWaveBands, Wavenumbers, unscale, wave_method, &
+                             use_MARBL, sfc_slope_masking_bug)
   type(ocean_state_type),       intent(in)  :: OS      !< The structure with the complete ocean state
   logical,            optional, intent(out) :: use_waves !< Indicates whether surface waves are in use
   integer,            optional, intent(out) :: NumWaveBands !< If present, this gives the number of
@@ -1101,6 +1115,12 @@ subroutine query_ocean_state(OS, use_waves, NumWaveBands, Wavenumbers, unscale, 
                                                        !! rescaling and return dimensional values in MKS units
   character(len=40),  optional, intent(out) :: wave_method !< Wave coupling method.
   logical,            optional, intent(out) :: use_MARBL !< Indicates whether MARBL is in use.
+  logical,            optional, intent(out) :: sfc_slope_masking_bug !< If true, the surface slopes returned
+                                                       !! to the caller of mom_export() in the So_dhdx and
+                                                       !! So_dhdy elements of the exportState have bugs that
+                                                       !! partly mask out or exaggerate some of the contributions
+                                                       !! to the slopes within two points to south or west of
+                                                       !! land and break rotational symmetry.
 
   logical :: undo_scaling
   undo_scaling = .false. ; if (present(unscale)) undo_scaling = unscale
@@ -1114,6 +1134,7 @@ subroutine query_ocean_state(OS, use_waves, NumWaveBands, Wavenumbers, unscale, 
   endif
   if (present(wave_method)) wave_method = OS%wave_method
   if (present(use_MARBL)) use_MARBL = OS%use_MARBL
+  if (present(sfc_slope_masking_bug)) sfc_slope_masking_bug = OS%sfc_slope_masking_bug
 
 end subroutine query_ocean_state
 
